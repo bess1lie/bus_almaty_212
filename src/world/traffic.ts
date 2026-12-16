@@ -32,7 +32,7 @@ export interface TrafficController {
 }
 
 // --- Мировая раскладка ---
-const LANE_OFFSET = 3.2;       // смещение полосы от оси дороги, м
+const LANE_WIDTH = 3.25;      // ширина полосы по умолчанию, м
 const CAR_Y = 0.06;            // высота колёс над нулём, м
 const PED_Y = 0.07;            // высота подошв (уровень тротуара), м
 const CAR_HIDE_SQ = 500 * 500; // дальше — не рисуем
@@ -256,6 +256,32 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
     return THREE.MathUtils.clamp(edge.lanes * 3.25 * 0.5 + 2, 4, 10);
   }
 
+  /** Полос в одну сторону: на односторонней — все, иначе половина. */
+  function lanesForDirection(edge: { oneWay: boolean; lanes: number }): number {
+    const total = Math.max(1, Math.round(edge.lanes || 2));
+    return edge.oneWay ? total : Math.max(1, Math.floor(total / 2));
+  }
+
+  /**
+   * Центр полосы от оси дороги. Ширина OSM ограничивает смещение, поэтому
+   * на узкой двухполосной улице машина не уезжает на тротуар.
+   */
+  function laneOffset(
+    edge: { oneWay: boolean; lanes: number; width: number },
+    laneIndex: number,
+  ): number {
+    const lanes = lanesForDirection(edge);
+    const half = edge.width > 0 ? edge.width * 0.5 : lanes * LANE_WIDTH * 0.5;
+    const usable = Math.max(1.5, (edge.oneWay ? half * 2 : half) - 0.6);
+    const lane = Math.min(LANE_WIDTH, usable / lanes);
+    const index = Math.max(0, Math.min(lanes - 1, laneIndex));
+    return Math.min(usable - lane * 0.5, lane * (index + 0.5));
+  }
+
+  function randomLaneOffset(edge: { oneWay: boolean; lanes: number; width: number }): number {
+    return laneOffset(edge, Math.floor(rand() * lanesForDirection(edge)));
+  }
+
   /** Случайное ребро в кольце расстояний от игрока — трафик не спавнится за горизонтом. */
   function pickEdgeNear(px: number, pz: number, minD: number, maxD: number) {
     if (!graph || graph.edges.length === 0) return null;
@@ -289,7 +315,7 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
       az: start[1],
       ux: ((b[0] - a[0]) / len) * dir,
       uz: ((b[1] - a[1]) / len) * dir,
-      off: LANE_OFFSET,
+      off: randomLaneOffset(edge),
       t: rand() * 0.8,
       length: len,
       edgeId: edge.id,
@@ -336,7 +362,7 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
       graphCars[i] = {
         ax: endX, az: endZ,
         ux: best.dx / best.len, uz: best.dz / best.len,
-        off: gc.off, t: 0, length: best.len,
+        off: randomLaneOffset(best.edge), t: 0, length: best.len,
         edgeId: best.edge.id,
         oneWay: best.edge.oneWay,
         speedLimit: edgeSpeedLimit(best.edge),

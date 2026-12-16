@@ -67,12 +67,14 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
     for (const raw of rawStops) {
       if (!raw || typeof raw !== 'object') continue;
       const s = raw as Record<string, unknown>;
-      if (!polyOk(s.position)) continue;
-      const pos = (s.position as Array<[number, number]>)[0];
-      if (!pos) continue;
+      // В тайле position — точка [x, z], а не полигон.
+      if (!Array.isArray(s.position) || s.position.length < 2) continue;
+      const px = Number(s.position[0]);
+      const pz = Number(s.position[1]);
+      if (!finite(px) || !finite(pz)) continue;
       stops.push({
         id: typeof s.id === 'string' ? s.id : undefined,
-        position: [Number(pos[0]), Number(pos[1])],
+        position: [px, pz],
         yaw: finite(s.yaw) ? s.yaw : 0,
         model: typeof s.model === 'string' ? s.model : undefined,
         name: typeof s.name === 'string' ? s.name : undefined,

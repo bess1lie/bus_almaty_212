@@ -638,8 +638,8 @@ export function createStreetProps(
       );
     }
 
-    // A tile contains at most two explicitly supplied stop placements.
-    if (stops.length > 2) stops.length = 2;
+    // Ограничение по числу остановок задаёт видимый бюджет в update(),
+    // а не обрезка данных тайла: иначе на тайл попадали только 2 остановки.
 
     // If stop points were not supplied, put 1-2 stops on long road segments, outside the carriageway.
     if (stops.length === 0 && roads.length > 0) {

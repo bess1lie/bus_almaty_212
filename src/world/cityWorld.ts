@@ -21,7 +21,7 @@ const TILE_HYSTERESIS = 1.0;      // порог в тайлах перед вы�
 const LOD_MOVE_THRESHOLD_SQ = 6 * 6; // пересчёт LOD только при сдвиге > 6 м
 const MAX_SHADOW_INSTANCES = 160;  // тени только ближайших зданий
 
-interface RoadEdge { id: number; a: number; b: number; oneWay: boolean; speed: number; lanes: number; }
+interface RoadEdge { id: number; a: number; b: number; oneWay: boolean; speed: number; lanes: number; width: number; }
 
 /** Граф дорог: стабильные ID рёбер + сантиметровая привязка узлов. */
 export class RoadGraph {
@@ -39,14 +39,14 @@ export class RoadGraph {
     this.idx.set(k, i);
     return i;
   };
-  addRoad(poly: Array<[number, number]>, oneWay: boolean, speed: number, lanes: number): number[] {
+  addRoad(poly: Array<[number, number]>, oneWay: boolean, speed: number, lanes: number, width = 0): number[] {
     const added: number[] = [];
     for (let i = 0; i < poly.length - 1; i++) {
       const a = this.index(poly[i][0], poly[i][1]);
       const b = this.index(poly[i + 1][0], poly[i + 1][1]);
       if (a === b) continue;
       const id = this.nextEdgeId++;
-      this.edges.push({ id, a, b, oneWay, speed, lanes });
+      this.edges.push({ id, a, b, oneWay, speed, lanes, width });
       added.push(id);
     }
     return added;
@@ -83,7 +83,7 @@ export interface BuildingSource {
 export interface CityTilePayload {
   buildings: BuildingSource[];
   roads?: THREE.Object3D | null;
-  roadLines?: Array<{ poly: Array<[number, number]>; oneWay: boolean; speed: number; lanes: number }>;
+  roadLines?: Array<{ poly: Array<[number, number]>; oneWay: boolean; speed: number; lanes: number; w?: number }>;
 }
 
 export interface CityTileProvider {
@@ -386,7 +386,7 @@ export class CityWorld {
     root.position.set(x * this.tileSize, 0, z * this.tileSize);
     if (payload.roads) root.add(payload.roads);
     const edgeIdx: number[] = [];
-    for (const r of payload.roadLines ?? []) edgeIdx.push(...this.graph.addRoad(r.poly, r.oneWay, r.speed, r.lanes));
+    for (const r of payload.roadLines ?? []) edgeIdx.push(...this.graph.addRoad(r.poly, r.oneWay, r.speed, r.lanes, r.w ?? 0));
     this.tileEdges.set(key, edgeIdx);
 
     const buildings: BuildingRuntime[] = [];

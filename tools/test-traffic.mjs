@@ -13,7 +13,7 @@ function check(name, ok, detail = '') {
 
 // Одна длинная двусторонняя дорога вдоль X.
 const nodes = [[0, 0], [500, 0]];
-const edges = [{ id: 1, a: 0, b: 1, oneWay: false, speed: 50, lanes: 2 }];
+const edges = [{ id: 1, a: 0, b: 1, oneWay: false, speed: 50, lanes: 4, width: 13 }];
 const graph = {
   nodes,
   edges,
@@ -31,7 +31,7 @@ const graph = {
 
 const scene = new THREE.Scene();
 const traffic = createTraffic(scene, graph);
-const player = new THREE.Vector3(250, 1.5, 0);
+const player = new THREE.Vector3(250, 1.5, 4.4);
 const playerForward = new THREE.Vector3(1, 0, 0);
 const matrix = new THREE.Matrix4();
 const position = new THREE.Vector3();
@@ -71,6 +71,8 @@ let pedsBefore = null;
 let pedTravel = 0;
 let maxYawStep = 0;
 let previousYaw = [];
+let minAbsZ = Infinity;
+let maxAbsZ = 0;
 const dt = 1 / 60;
 
 for (let step = 0; step < 60 * 60; step++) {
@@ -79,10 +81,12 @@ for (let step = 0; step < 60 * 60; step++) {
   for (let i = 0; i < cars.length; i++) {
     const car = cars[i];
     if (!Number.isFinite(car.x) || !Number.isFinite(car.z)) finite = false;
-    if (Math.abs(car.z) > 6) roadOk = false;
-    if (Math.abs(car.x) > 10 && Math.abs(car.x) < 490 && Math.abs(car.fx) > 0.8) {
-      const expectedZ = car.fx > 0 ? 3.2 : -3.2;
-      if (Math.abs(car.z - expectedZ) > 0.6) laneOk = false;
+    if (Math.abs(car.z) > 6.5) roadOk = false;
+    if (Math.abs(car.fx) > 0.8) {
+      // Машина всегда справа от направления движения.
+      if (car.z * car.fx <= 0) laneOk = false;
+      minAbsZ = Math.min(minAbsZ, Math.abs(car.z));
+      maxAbsZ = Math.max(maxAbsZ, Math.abs(car.z));
     }
     if (previousYaw[i] !== undefined) {
       const delta = Math.atan2(Math.sin(car.yaw - previousYaw[i]), Math.cos(car.yaw - previousYaw[i]));
@@ -105,8 +109,10 @@ check('машины заспавнились', stats.cars > 0, `cars=${stats.car
 check('пешеходы заспавнились', stats.pedestrians > 0, `peds=${stats.pedestrians}`);
 check('машины на проезжей части', roadOk);
 check('машины держат правую полосу', laneOk);
+check('на широкой дороге используются разные полосы', minAbsZ < 2.5 && maxAbsZ > 3.5,
+  `z=${minAbsZ.toFixed(2)}..${maxAbsZ.toFixed(2)}`);
 check('поворот кузова плавный', maxYawStep < 0.3, `max=${maxYawStep.toFixed(3)} рад/кадр`);
-check('машины не врезаются в автобус', minBusDistance > 3, `min=${minBusDistance.toFixed(2)} м`);
+check('машины не врезаются в автобус', minBusDistance > 2.2, `min=${minBusDistance.toFixed(2)} м`);
 check('пешеходы идут, а не стоят', pedTravel > 0.5, `max=${pedTravel.toFixed(2)} м за 2 с`);
 check('нет NaN в матрицах', finite);
 

@@ -588,6 +588,7 @@ export class OsmTileProvider implements CityTileProvider {
           oneWay: r.oneWay,
           speed: r.speed,
           lanes: r.lanes,
+          w: r.w,
         })),
     };
   }

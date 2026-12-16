@@ -7,7 +7,10 @@ import type { BusVisualLike, BusVisualTelemetry } from './bus-visual';
 
 const WHEEL_RADIUS = 0.42;
 const MAX_FRONT_STEER_RAD = 0.42;
-const MAX_STEERING_WHEEL_RAD = 2.0;
+// Полный ход руля 960° (2,67 оборота) — как у городского автобуса.
+// steer нормализован в -1..1, поэтому на сторону приходится половина.
+const STEERING_WHEEL_LOCK_DEG = 960;
+const MAX_STEERING_WHEEL_RAD = THREE.MathUtils.degToRad(STEERING_WHEEL_LOCK_DEG) * 0.5;
 const GAUGE_SWEEP = THREE.MathUtils.degToRad(240);
 const SPEED_GAUGE_MAX_KMH = 120;
 const DOOR_TRAVEL = 0.42;
@@ -246,6 +249,8 @@ export async function createModernBusVisual(
   dashboard.add(panel);
   const speedNeedle = new THREE.Group();
   const rpmNeedle = new THREE.Group();
+  speedNeedle.name = 'speed_needle';
+  rpmNeedle.name = 'rpm_needle';
   speedNeedle.position.set(-0.23, 0.04, 0.15);
   rpmNeedle.position.set(0.23, 0.04, 0.15);
   dashboard.add(speedNeedle, rpmNeedle);
@@ -254,7 +259,8 @@ export async function createModernBusVisual(
     face.rotation.x = Math.PI / 2;
     group.add(face);
     const needle = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.105, 0.008), needleMat);
-    needle.position.y = 0.04;
+    // Перед циферблатом, иначе белый цилиндр шкалы перекрывает стрелку.
+    needle.position.set(0, 0.04, 0.012);
     group.add(needle);
   }
 
@@ -297,6 +303,7 @@ class ModernBusVisual implements BusVisualLike {
   private readonly needleMat: THREE.MeshStandardMaterial;
   private speedNeedleAngle = 0;
   private rpmNeedleAngle = 0;
+  private steeringWheelAngle = 0;
   private dashGlow = 0;
 
   constructor(
@@ -354,7 +361,15 @@ class ModernBusVisual implements BusVisualLike {
     // Только передние колёса поворачиваются; руль и двери — отдельные pivot'ы.
     this.wheels[0].node.rotation.y = steerAngle;
     this.wheels[1].node.rotation.y = steerAngle;
-    this.steerTurn.setFromAxisAngle(this.steerAxis, -steer * MAX_STEERING_WHEEL_RAD);
+    // 960° от упора до упора, но с инерцией: без неё руль делал бы
+    // несколько оборотов в секунду при быстром отклике дорожных колёс.
+    this.steeringWheelAngle = THREE.MathUtils.damp(
+      this.steeringWheelAngle,
+      -steer * MAX_STEERING_WHEEL_RAD,
+      5,
+      Math.min(dt, 0.1),
+    );
+    this.steerTurn.setFromAxisAngle(this.steerAxis, this.steeringWheelAngle);
     this.steerPivot.node.quaternion.copy(this.steerRestQuat).premultiply(this.steerTurn);
 
     const lv = rigidBody.linvel();

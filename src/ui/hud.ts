@@ -4,6 +4,7 @@
 
 export class HUD {
   private speed: HTMLElement | null;
+  private speedDial: HTMLElement | null;
   private gear: HTMLElement | null;
   private route: HTMLElement | null;
   private nextStop: HTMLElement | null;
@@ -13,6 +14,7 @@ export class HUD {
 
   constructor() {
     this.speed = document.querySelector('[data-field="speed"]');
+    this.speedDial = document.querySelector('.speed-dial');
     this.gear = document.querySelector('[data-field="gear"]');
     this.route = document.querySelector('[data-field="route"]');
     this.nextStop = document.querySelector('[data-field="next-stop"]');
@@ -55,5 +57,9 @@ export class HUD {
   update(speedKmh: number, gear: string) {
     if (this.speed) this.speed.textContent = Math.round(speedKmh).toString();
     if (this.gear) this.gear.textContent = gear;
+    if (this.speedDial) {
+      const ratio = Math.max(0, Math.min(1, speedKmh / 90));
+      this.speedDial.style.setProperty('--speed-ratio', ratio.toFixed(3));
+    }
   }
 }

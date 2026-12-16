@@ -3,11 +3,13 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import type { RigidBody } from '@dimforge/rapier3d-compat';
-import type { BusVisualLike } from './bus-visual';
+import type { BusVisualLike, BusVisualTelemetry } from './bus-visual';
 
 const WHEEL_RADIUS = 0.42;
 const MAX_FRONT_STEER_RAD = 0.42;
-const MAX_STEERING_WHEEL_RAD = 1.25;
+const MAX_STEERING_WHEEL_RAD = 2.0;
+const GAUGE_SWEEP = THREE.MathUtils.degToRad(240);
+const SPEED_GAUGE_MAX_KMH = 120;
 const DOOR_TRAVEL = 0.42;
 const DOOR_DAMPING = 8;
 const MAX_CAMERA_ROLL = THREE.MathUtils.degToRad(2);
@@ -35,6 +37,40 @@ function required(root: THREE.Object3D, name: string): THREE.Object3D {
   const object = root.getObjectByName(name);
   if (!object) throw new Error(`[bus-modern] В GLB отсутствует узел "${name}"`);
   return object;
+}
+
+/**
+ * Ось рулевой колонки в пространстве root: берём локальную ось узла руля,
+ * наиболее близкую к направлению «к водителю». Без этого руль вращался
+ * вокруг мировой Z и кувыркался вместо поворота.
+ */
+function computeSteerAxis(
+  root: THREE.Object3D,
+  wheel: THREE.Object3D,
+  driverAnchor: THREE.Object3D,
+): THREE.Vector3 {
+  const wheelWorld = wheel.getWorldPosition(new THREE.Vector3());
+  const wheelLocal = root.worldToLocal(wheelWorld.clone());
+  const rootInverse = root.getWorldQuaternion(new THREE.Quaternion()).invert();
+  const wheelInRoot = rootInverse.multiply(wheel.getWorldQuaternion(new THREE.Quaternion()));
+  const toDriver = driverAnchor.position.clone().sub(wheelLocal);
+  if (toDriver.lengthSq() < 1e-6) toDriver.set(0, 0, 1);
+  toDriver.normalize();
+
+  const candidates = [
+    new THREE.Vector3(1, 0, 0),
+    new THREE.Vector3(0, 1, 0),
+    new THREE.Vector3(0, 0, 1),
+  ].map((axis) => axis.applyQuaternion(wheelInRoot).normalize());
+
+  let best = candidates[0];
+  let bestDot = Math.abs(best.dot(toDriver));
+  for (const axis of candidates.slice(1)) {
+    const dot = Math.abs(axis.dot(toDriver));
+    if (dot > bestDot) { best = axis; bestDot = dot; }
+  }
+  if (best.dot(toDriver) < 0) best.negate();
+  return best;
 }
 
 function tuneMaterials(root: THREE.Object3D, livery: ModernBusLivery): void {
@@ -178,6 +214,7 @@ export async function createModernBusVisual(
   const wheelRl = makePivot('wheel_RL');
   const wheelRr = makePivot('wheel_RR');
   const steerPivot = makePivot('steering_wheel');
+  const steerAxis = computeSteerAxis(root, steeringNode, cabinAnchor);
   const doorFrontA = makePivot('door_front_a');
   const doorFrontB = makePivot('door_front_b');
   const doorMid = makePivot('door_mid');
@@ -216,7 +253,7 @@ export async function createModernBusVisual(
 
   return new ModernBusVisual(
     scene, root, yawRig, pitchRig, rollRig,
-    [wheelFl, wheelFr, wheelRl, wheelRr], steerPivot,
+    [wheelFl, wheelFr, wheelRl, wheelRr], steerPivot, steerAxis,
     [doorFrontA, doorFrontB, doorMid, doorRear],
     mirrorLeft, mirrorRight,
     [speedNeedle, rpmNeedle], needleMat,
@@ -234,8 +271,10 @@ class ModernBusVisual implements BusVisualLike {
   private readonly rollRig: THREE.Group;
   private readonly wheels: Pivot[];
   private readonly steerPivot: Pivot;
+  private readonly steerAxis: THREE.Vector3;
+  private readonly steerRestQuat: THREE.Quaternion;
+  private readonly steerTurn = new THREE.Quaternion();
   private readonly doors: Pivot[];
-  private readonly steerRestZ: number;
   private cameraRoll = 0;
   private doorAmount = 0;
   private doorTarget = 0;
@@ -255,6 +294,7 @@ class ModernBusVisual implements BusVisualLike {
     rollRig: THREE.Group,
     wheels: Pivot[],
     steerPivot: Pivot,
+    steerAxis: THREE.Vector3,
     doors: Pivot[],
     mirrorLeft: THREE.Object3D,
     mirrorRight: THREE.Object3D,
@@ -268,12 +308,13 @@ class ModernBusVisual implements BusVisualLike {
     this.rollRig = rollRig;
     this.wheels = wheels;
     this.steerPivot = steerPivot;
+    this.steerAxis = steerAxis;
+    this.steerRestQuat = steerPivot.node.quaternion.clone();
     this.doors = doors;
     this.mirrorCamLeft = mirrorLeft;
     this.mirrorCamRight = mirrorRight;
     this.needles = needles;
     this.needleMat = needleMat;
-    this.steerRestZ = steerPivot.node.rotation.z;
   }
 
   get doorsOpenAmount(): number { return this.doorAmount; }
@@ -289,18 +330,19 @@ class ModernBusVisual implements BusVisualLike {
     );
   }
 
-  updateFromPhysics(dt: number, rigidBody: RigidBody, steeringInput: number): void {
+  updateFromPhysics(dt: number, rigidBody: RigidBody, telemetry: BusVisualTelemetry): void {
     if (!Number.isFinite(dt) || dt <= 0) return;
     const t = rigidBody.translation(), q = rigidBody.rotation();
     this.root.position.set(t.x, t.y, t.z);
     this.root.quaternion.set(q.x, q.y, q.z, q.w);
 
-    const steer = THREE.MathUtils.clamp(Number.isFinite(steeringInput) ? steeringInput : 0, -1, 1);
+    const steer = THREE.MathUtils.clamp(Number.isFinite(telemetry.steering) ? telemetry.steering : 0, -1, 1);
     const steerAngle = -steer * MAX_FRONT_STEER_RAD;
     // Только передние колёса поворачиваются; руль и двери — отдельные pivot'ы.
     this.wheels[0].node.rotation.y = steerAngle;
     this.wheels[1].node.rotation.y = steerAngle;
-    this.steerPivot.node.rotation.z = this.steerRestZ - steer * MAX_STEERING_WHEEL_RAD;
+    this.steerTurn.setFromAxisAngle(this.steerAxis, -steer * MAX_STEERING_WHEEL_RAD);
+    this.steerPivot.node.quaternion.copy(this.steerRestQuat).premultiply(this.steerTurn);
 
     const lv = rigidBody.linvel();
     this.velocity.set(lv.x, lv.y, lv.z);
@@ -319,11 +361,12 @@ class ModernBusVisual implements BusVisualLike {
     );
     this.rollRig.rotation.z = this.cameraRoll;
 
-    // Стрелки: шкала 0..120 км/ч и 0..4000 об/мин.
-    const kmh = Math.abs(this.velocity.length()) * 3.6;
-    const speedTarget = -THREE.MathUtils.clamp(kmh / 120, 0, 1) * 4.1;
-    const rpm = 700 + THREE.MathUtils.clamp(kmh / 80, 0, 1) * 1900 + Math.abs(steer) * 200;
-    const rpmTarget = -THREE.MathUtils.clamp(rpm / 4000, 0, 1) * 4.1;
+    // Стрелки: симметричная шкала 240° (0 слева-внизу, максимум справа-внизу).
+    const gaugeAngle = (ratio: number) => (0.5 - THREE.MathUtils.clamp(ratio, 0, 1)) * GAUGE_SWEEP;
+    const kmh = Math.abs(telemetry.speedKmh);
+    const speedTarget = gaugeAngle(kmh / SPEED_GAUGE_MAX_KMH);
+    const maxRpm = Math.max(1, telemetry.maxRpm * 1.15);
+    const rpmTarget = gaugeAngle(telemetry.engineRpm / maxRpm);
     const animDt = Math.min(dt, 0.1);
     this.speedNeedleAngle = THREE.MathUtils.damp(this.speedNeedleAngle, speedTarget, 10, animDt);
     this.rpmNeedleAngle = THREE.MathUtils.damp(this.rpmNeedleAngle, rpmTarget, 10, animDt);

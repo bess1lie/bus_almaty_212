@@ -30,5 +30,8 @@ jobs:
       - name: Geometry tests
         run: npm run test:geometry
 
+      - name: Drive model tests
+        run: npm run test:drive
+
       - name: Build
         run: npm run build

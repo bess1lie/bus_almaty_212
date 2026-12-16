@@ -27,6 +27,20 @@ export type BusVisualOptions = {
   cameraFar?: number;
 };
 
+/** Общие данные для приборной панели и органов управления. */
+export interface BusVisualTelemetry {
+  /** Угол руля, нормализованный: -1 влево, +1 вправо. */
+  steering: number;
+  /** Продольная скорость со знаком, км/ч. */
+  speedKmh: number;
+  /** Текущие обороты двигателя. */
+  engineRpm: number;
+  /** Максимальные обороты двигателя (для шкалы тахометра). */
+  maxRpm: number;
+  /** Текущая передача: -1 задний ход, 1..N вперёд. */
+  gear: number;
+}
+
 /** Общий интерфейс всех реализаций визуала автобуса (legacy GLB и CC0 GLB). */
 export interface BusVisualLike {
   readonly root: THREE.Object3D;
@@ -35,7 +49,7 @@ export interface BusVisualLike {
   readonly doorsOpenAmount: number;
   setDoorsOpen(open: boolean): void;
   setLook(yaw: number, pitch: number): void;
-  updateFromPhysics(dt: number, rigidBody: RigidBody, steeringInput: number): void;
+  updateFromPhysics(dt: number, rigidBody: RigidBody, telemetry: BusVisualTelemetry): void;
   removeFromScene(): void;
 }
 
@@ -331,7 +345,7 @@ export class BusVisual implements BusVisualLike {
   updateFromPhysics(
     dt: number,
     rigidBody: RigidBody,
-    steeringInput: number,
+    telemetry: BusVisualTelemetry,
   ): void {
     if (!Number.isFinite(dt) || dt <= 0) return;
 
@@ -343,7 +357,7 @@ export class BusVisual implements BusVisualLike {
     this.root.quaternion.set(rotation.x, rotation.y, rotation.z, rotation.w);
 
     const steer = THREE.MathUtils.clamp(
-      Number.isFinite(steeringInput) ? steeringInput : 0,
+      Number.isFinite(telemetry.steering) ? telemetry.steering : 0,
       -1,
       1,
     );
@@ -383,16 +397,16 @@ export class BusVisual implements BusVisualLike {
 
     const animationDt = Math.min(dt, 0.1);
 
-    // Анимация стрелок по аудиту: шкала 0..120 км/ч, плавный damp
-    const kmh = Math.abs(this.velocity.length()) * 3.6;
+    // Анимация стрелок: спидометр 0..120 км/ч, тахометр 0..maxRpm.
+    const kmh = Math.abs(telemetry.speedKmh);
     const speedRatio = THREE.MathUtils.clamp(kmh / 120, 0, 1);
-    const speedTarget = this.speedNeedleRest - speedRatio * 4.1;
+    const speedTarget = this.speedNeedleRest - speedRatio * 4.19;
     this.speedNeedleAngle = THREE.MathUtils.damp(this.speedNeedleAngle, speedTarget, 10, animationDt);
     if (this.speedNeedle) this.speedNeedle.rotation.z = this.speedNeedleAngle;
 
-    const rpm = 700 + THREE.MathUtils.clamp(kmh / 80, 0, 1) * 1900 + Math.abs(steer) * 200;
-    const rpmRatio = THREE.MathUtils.clamp(rpm / 4000, 0, 1);
-    const tachTarget = this.tachNeedleRest - rpmRatio * 4.1;
+    const maxRpm = Math.max(1, telemetry.maxRpm);
+    const rpmRatio = THREE.MathUtils.clamp(telemetry.engineRpm / maxRpm, 0, 1);
+    const tachTarget = this.tachNeedleRest - rpmRatio * 4.19;
     this.tachNeedleAngle = THREE.MathUtils.damp(this.tachNeedleAngle, tachTarget, 10, animationDt);
     if (this.tachNeedle) this.tachNeedle.rotation.z = this.tachNeedleAngle;
 

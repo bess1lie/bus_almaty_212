@@ -413,7 +413,7 @@ function animate(time: number) {
     scene.userData.timeOfDay = scene.userData.timeOfDay === 'night' ? 'day' : 'night';
     console.info('[time]', scene.userData.timeOfDay);
   }
-  updateEngine(Math.min(1, bus.getSpeedKmh() / 90), input.throttle > 0 ? 1 : 0);
+  updateEngine(bus.getEngineRpmNormalized(), bus.getEngineLoad());
   clearFrameFlags();
 
   // Арбитраж источников: клавиатура/геймпад приоритетнее тача.

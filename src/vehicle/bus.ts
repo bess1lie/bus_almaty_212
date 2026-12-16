@@ -10,26 +10,12 @@ import type { RigidBody } from '@dimforge/rapier3d-compat';
 import type { InputState } from '../core/input';
 import { createBusVisual, type BusVisualLike } from './bus-visual';
 import { createModernBusVisual, type ModernBusLivery } from './bus-visual-modern';
+import { VehicleModel, DEFAULT_DRIVE_CONFIG } from './driveModel';
 
 const BUS_LENGTH = 12;
 const BUS_WIDTH = 2.5;
 const BODY_H = 3.05;
 const BODY_HALF = BODY_H / 2;
-
-const MAX_SPEED = 25;      // м/с (~90 км/ч)
-const REVERSE_MAX = 7;     // м/с (~25 км/ч)
-const MAX_STEER = 0.48;    // рад (~27°)
-
-// Тяжёлый автобус (по аудиту симуляторов)
-const REVERSE_ACCEL = 1.4;
-const HANDBRAKE_DECEL = 6.5;
-const COAST_DRAG = 0.35;
-const WHEELBASE = 6.2;
-
-function moveTowards(current: number, target: number, maxDelta: number): number {
-  if (Math.abs(target - current) <= maxDelta) return target;
-  return current + Math.sign(target - current) * maxDelta;
-}
 
 // Старт: реальная дорога primary (w=13) в 2.3 км юго-западнее центра.
 // Точка взята из полилинии OSM road; тангент direction=(+0.1053,-0.9944).
@@ -40,20 +26,6 @@ const START_YAW = -0.1054; // тангенс дороги (+0.1053,-0.9944): for
 
 export type CameraMode = 'driver' | 'chase';
 export type DriveMode = 'arcade' | 'sim';
-
-interface DriveTuning {
-  accel: number;
-  gasTau: number;
-  brake: number;
-  steerTau: number;
-  yawRate: number;
-  brakeFade: number;
-}
-
-const TUNING: Record<DriveMode, DriveTuning> = {
-  arcade: { accel: 3.2, gasTau: 0.16, brake: 4.8, steerTau: 0.13, yawRate: 0.78, brakeFade: 0.05 },
-  sim: { accel: 2.2, gasTau: 0.32, brake: 3.4, steerTau: 0.22, yawRate: 0.66, brakeFade: 0.12 },
-};
 
 export class Bus {
   readonly body: RigidBody;
@@ -67,19 +39,15 @@ export class Bus {
   private cameraMode: CameraMode = 'driver';
   private driveMode: DriveMode = 'arcade';
   private camera: THREE.PerspectiveCamera;
+  private readonly model: VehicleModel;
   doorsOpen = false;
 
-  private speed = 0;         // м/с, со знаком
-  private steer = 0;         // текущий угол руля
-  private throttleActual = 0;
-  private brakeActual = 0;
-  private brakeHeat = 0;
-  private yawRate = 0;
   private ridePhase = 0;
   private rideHeave = 0;
   private readonly forwardTmp = new THREE.Vector3();
+  private readonly rightTmp = new THREE.Vector3();
   private readonly planarVelocity = new THREE.Vector3();
-  private readonly lateralVelocity = new THREE.Vector3();
+  private readonly rotationTmp = new THREE.Quaternion();
   private visualRoll = 0;    // визуальный крен
   private visualPitch = 0;   // визуальный наклон при торможении
   private lookYaw = 0;
@@ -91,11 +59,13 @@ export class Bus {
     this.rapi = getRapier();
     const RAPIER = this.rapi;
     const world = getPhysicsWorld();
+    this.model = new VehicleModel(DEFAULT_DRIVE_CONFIG);
 
-    // Физическое тело: только поворот вокруг Y, без крена (стабильно)
+    // Физическое тело: только поворот вокруг Y, без крена (стабильно).
+    // Угловое демпфирование минимально: устойчивость обеспечивает модель шин.
     const bodyDesc = RAPIER.RigidBodyDesc.dynamic()
       .setLinearDamping(0.0)
-      .setAngularDamping(0.8)
+      .setAngularDamping(0.05)
       .enabledRotations(false, true, false);
     this.body = world.createRigidBody(bodyDesc);
 
@@ -171,7 +141,11 @@ export class Bus {
 
   setCameraMode(mode: CameraMode) { this.cameraMode = mode; }
   getCameraMode(): CameraMode { return this.cameraMode; }
-  setDriveMode(mode: DriveMode) { this.driveMode = mode; }
+  setDriveMode(mode: DriveMode) {
+    this.driveMode = mode;
+    this.model.gripScale = mode === 'arcade' ? 1.12 : 1;
+    this.model.steerScale = mode === 'arcade' ? 1.2 : 1;
+  }
   getDriveMode(): DriveMode { return this.driveMode; }
   toggleDoors() {
     this.doorsOpen = !this.doorsOpen;
@@ -183,85 +157,49 @@ export class Bus {
     this.visual?.setLook(yaw, pitch);
   }
 
-  /** ДО world.step(), фиксированный шаг. Тяжёлая аркадная динамика. */
+  /** ДО world.step(), фиксированный шаг. Модель двигателя, шин и тормозов. */
   update(dt: number, input: Readonly<InputState>) {
-    const clamp = THREE.MathUtils.clamp;
-    const T = TUNING[this.driveMode];
-
-    // 1. Плавный отклик газа (при открытых дверях тяга заблокирована)
-    const gasTarget = this.doorsOpen ? 0 : clamp(input.throttle, -1, 1);
-    const gasTau = Math.abs(gasTarget) > Math.abs(this.throttleActual) ? T.gasTau : T.gasTau * 0.6;
-    this.throttleActual = THREE.MathUtils.damp(this.throttleActual, gasTarget, 1 / gasTau, dt);
-
-    // 2. Плавное нарастание тормозного усилия
-    const brakeTarget = input.handbrake ? 1 : clamp(input.brake, 0, 1);
-    this.brakeActual = THREE.MathUtils.damp(this.brakeActual, brakeTarget, 8, dt);
-    const speed01 = clamp(Math.abs(this.speed) / MAX_SPEED, 0, 1);
-
-    // 3. Нагрев тормозов и brake fade
-    this.brakeHeat = clamp(
-      this.brakeHeat + this.brakeActual * speed01 * dt * 0.10 - this.brakeHeat * dt * 0.06,
-      0, 1
-    );
-    const brakeFade = 1 - T.brakeFade * clamp((this.brakeHeat - 0.25) / 0.75, 0, 1);
-
-    // 4. Изменение скорости
-    if (this.brakeActual > 0.01) {
-      const dec = (input.handbrake ? HANDBRAKE_DECEL : T.brake) * this.brakeActual * brakeFade;
-      this.speed = moveTowards(this.speed, 0, dec * dt);
-    } else if (Math.abs(this.throttleActual) > 0.02) {
-      if (this.speed * this.throttleActual < 0 && Math.abs(this.speed) > 0.3) {
-        // нельзя мгновенно переключить передний ход на задний
-        this.speed = moveTowards(this.speed, 0, 1.4 * dt);
-      } else {
-        const torqueFactor = clamp(1 - 0.40 * Math.pow(speed01, 1.4), 0.60, 1);
-        const peak = this.throttleActual < 0 ? REVERSE_ACCEL : T.accel;
-        this.speed += this.throttleActual * peak * torqueFactor * dt;
-        this.speed = clamp(this.speed, -REVERSE_MAX, MAX_SPEED);
-      }
-    } else {
-      this.speed = moveTowards(this.speed, 0, (COAST_DRAG + speed01 * 0.12) * dt);
-    }
-
-    // 5. Инерция руля
-    const speedFactor = Math.max(0.34, 1 - speed01 * 0.65);
-    this.steer = THREE.MathUtils.damp(
-      this.steer, input.steering * MAX_STEER * speedFactor, 1 / T.steerTau, dt
-    );
-
-    // 6. Направление: кинематика поворота с ограничением yaw rate
     const rot = this.body.rotation();
-    const q = new THREE.Quaternion(rot.x, rot.y, rot.z, rot.w);
-    this.forwardTmp.set(0, 0, -1).applyQuaternion(q);
+    this.rotationTmp.set(rot.x, rot.y, rot.z, rot.w);
+    this.forwardTmp.set(0, 0, -1).applyQuaternion(this.rotationTmp);
     this.forwardTmp.y = 0;
     this.forwardTmp.normalize();
+    this.rightTmp.set(1, 0, 0).applyQuaternion(this.rotationTmp);
+    this.rightTmp.y = 0;
+    this.rightTmp.normalize();
 
-    const targetYawRate = clamp(
-      -this.speed / WHEELBASE * Math.tan(this.steer), -T.yawRate, T.yawRate
-    );
-    this.yawRate = THREE.MathUtils.damp(this.yawRate, targetYawRate, 4.5, dt);
-    this.body.setAngvel({ x: 0, y: this.yawRate, z: 0 }, true);
-
-    // 7. Частично сохраняем боковую скорость (инерция кузова)
+    // Синхронизируем модель с фактической скоростью тела: столкновения
+    // и упоры уменьшают её так же, как и тягу.
     const vel = this.body.linvel();
-    this.planarVelocity.set(vel.x, 0, vel.z);
-    const forwardSpeed = this.planarVelocity.dot(this.forwardTmp);
-    this.lateralVelocity.copy(this.planarVelocity)
-      .addScaledVector(this.forwardTmp, -forwardSpeed)
-      .multiplyScalar(Math.exp(-dt * 5.0));
-    this.planarVelocity.copy(this.forwardTmp).multiplyScalar(this.speed).add(this.lateralVelocity);
-    this.body.setLinvel({ x: this.planarVelocity.x, y: 0, z: this.planarVelocity.z }, true);
+    const st = this.model.state;
+    st.vLong = vel.x * this.forwardTmp.x + vel.z * this.forwardTmp.z;
+    st.vLat = vel.x * this.rightTmp.x + vel.z * this.rightTmp.z;
+    st.yawRate = -this.body.angvel().y;
 
-    // 8. Реакция тяжёлого кузова
-    const lateralAccel = this.speed * this.yawRate;
-    const targetRoll = clamp(-Math.atan2(lateralAccel, 9.81) * 0.18, -0.045, 0.045);
-    const targetPitch = clamp(
-      -this.brakeActual * 0.028 + Math.max(0, this.throttleActual) * 0.012, -0.03, 0.018
+    this.model.step({
+      throttle: this.doorsOpen ? 0 : input.throttle,
+      brake: input.brake,
+      steering: input.steering,
+      handbrake: input.handbrake,
+    }, dt);
+
+    this.planarVelocity
+      .copy(this.forwardTmp).multiplyScalar(st.vLong)
+      .addScaledVector(this.rightTmp, st.vLat);
+    this.body.setLinvel({ x: this.planarVelocity.x, y: 0, z: this.planarVelocity.z }, true);
+    this.body.setAngvel({ x: 0, y: -st.yawRate, z: 0 }, true);
+
+    // Реакция тяжёлого кузова: крен от бокового ускорения, клевок от продольного.
+    const gravity = this.model.config.chassis.gravity;
+    const targetRoll = THREE.MathUtils.clamp(
+      Math.atan2(st.latAccel, gravity) * 0.18, -0.045, 0.045,
     );
+    const targetPitch = THREE.MathUtils.clamp(st.longAccel * 0.006, -0.03, 0.018);
     this.visualRoll = THREE.MathUtils.damp(this.visualRoll, targetRoll, 3, dt);
     this.visualPitch = THREE.MathUtils.damp(this.visualPitch, targetPitch, 2.5, dt);
 
-    // 9. Низкочастотная вибрация кузова
+    // Низкочастотная вибрация кузова.
+    const speed01 = THREE.MathUtils.clamp(Math.abs(st.vLong) / this.model.config.chassis.maxSpeed, 0, 1);
     this.ridePhase += dt * (2.2 + speed01 * 4.5);
     this.rideHeave = Math.sin(this.ridePhase) * (0.002 + speed01 * 0.004)
       + Math.sin(this.ridePhase * 2.7) * 0.001;
@@ -272,6 +210,7 @@ export class Bus {
     const pos = this.body.translation();
     const rot = this.body.rotation();
     const q = new THREE.Quaternion(rot.x, rot.y, rot.z, rot.w);
+    const st = this.model.state;
 
     // Визуальный наклон поверх физического поворота
     const tilt = new THREE.Quaternion().setFromEuler(
@@ -280,14 +219,21 @@ export class Bus {
     const visualQ = q.clone().multiply(tilt);
 
     if (this.visual) {
-      this.visual.updateFromPhysics(dt, this.body, this.steer / MAX_STEER);
+      const maxSteer = this.model.config.chassis.maxSteer;
+      this.visual.updateFromPhysics(dt, this.body, {
+        steering: st.steer / maxSteer,
+        speedKmh: st.vLong * 3.6,
+        engineRpm: st.rpm,
+        maxRpm: this.model.config.engine.maxRpm,
+        gear: st.gear,
+      });
       this.visual.root.position.y += this.rideHeave;
       // В driver mode крен кузова НЕ применяем — иначе камера внутри получает двойной крен
       if (this.cameraMode !== 'driver') this.visual.root.quaternion.copy(visualQ);
     } else if (this.fallback) {
       this.fallback.position.set(pos.x, pos.y + this.rideHeave, pos.z);
       this.fallback.quaternion.copy(visualQ);
-      const spin = (this.speed / 0.55) * dt;
+      const spin = (st.vLong / 0.55) * dt;
       for (const w of this.fallbackWheels) w.rotation.x += spin;
     }
 
@@ -311,8 +257,18 @@ export class Bus {
     const p = this.body.translation();
     return new THREE.Vector3(p.x, p.y, p.z);
   }
-  getSpeedKmh(): number { return Math.abs(this.speed) * 3.6; }
-  getGear(): string { return this.speed < -0.2 ? 'R' : 'D'; }
+  getSpeedKmh(): number { return Math.abs(this.model.state.vLong) * 3.6; }
+  getGear(): string {
+    const st = this.model.state;
+    if (st.gear < 0) return 'R';
+    if (Math.abs(st.vLong) < 0.3 && st.rpm < this.model.config.engine.idleRpm * 1.2) return 'N';
+    return `D${st.gear}`;
+  }
+  getEngineRpm(): number { return this.model.state.rpm; }
+  getEngineRpmNormalized(): number {
+    return this.model.state.rpm / this.model.config.engine.maxRpm;
+  }
+  getEngineLoad(): number { return Math.max(0, Math.min(1, Math.abs(this.model.state.driveForce) / 30000)); }
   getLinearVelocity(): THREE.Vector3 {
     const v = this.body.linvel();
     return new THREE.Vector3(v.x, v.y, v.z);

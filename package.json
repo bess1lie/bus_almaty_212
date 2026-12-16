@@ -7,7 +7,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "lint": "eslint . --ext ts,js --report-unused-disable-directives --max-warnings 0",
-    "test:geometry": "node --experimental-strip-types tools/test-building-geometry.mjs"
+    "test:geometry": "node --experimental-strip-types tools/test-building-geometry.mjs",
+    "test:drive": "node --experimental-strip-types tools/test-drive-model.mjs"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.21.0",

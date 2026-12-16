@@ -31,7 +31,7 @@ let scene: THREE.Scene;
 let camera: THREE.PerspectiveCamera;
 let chaseCam: THREE.PerspectiveCamera;
 let renderer: THREE.WebGLRenderer;
-let clock: THREE.Clock;
+let timer: THREE.Timer;
 let bus: Bus;
 let cityWorld: CityWorld;
 let streetProps: ReturnType<typeof createStreetProps>;
@@ -148,7 +148,6 @@ async function main() {
   const modelPromise = bus.loadModel(modelUrl, camera, renderer, fallbackUrl);
 
   // 5. Ввод, звук, UI — сразу
-  void initAudio().catch((e) => console.warn('[audio]', e));
   initInput();
   setupTouchZones(container);
   setupLookControl(renderer.domElement);
@@ -156,6 +155,16 @@ async function main() {
   passengers = new PassengerService();
   shift = new ShiftManager();
   setupMenuButtons();
+
+  // AudioContext создаём только после жеста пользователя: до него браузер
+  // блокирует звук и пишет предупреждение на каждый узел.
+  const unlockAudio = () => {
+    window.removeEventListener('pointerdown', unlockAudio);
+    window.removeEventListener('keydown', unlockAudio);
+    void initAudio().catch((e) => console.warn('[audio]', e));
+  };
+  window.addEventListener('pointerdown', unlockAudio, { once: true });
+  window.addEventListener('keydown', unlockAudio, { once: true });
 
   // Маршруты: загружаем индекс остановок в фоне
   routeTracker = new RouteTracker();
@@ -174,7 +183,8 @@ async function main() {
     });
   }
 
-  clock = new THREE.Clock();
+  timer = new THREE.Timer();
+  timer.connect(document);
   window.addEventListener('resize', onResize);
 
   if (loadingEl) {
@@ -182,7 +192,7 @@ async function main() {
     setTimeout(() => loadingEl.remove(), 400);
   }
 
-  animate(0);
+  animate(performance.now());
 
   // После загрузки модели — включаем кабину
   void modelPromise.then((loaded) => {
@@ -383,7 +393,8 @@ function animate(time: number) {
   requestAnimationFrame(animate);
   const frameStart = performance.now();
 
-  const frameDt = Math.min(clock.getDelta(), 0.05);
+  timer.update(time);
+  const frameDt = Math.min(timer.getDelta(), 0.05);
   if (paused) { renderer.render(scene, currentMode === 'driver' ? camera : chaseCam); return; }
   accumulator = Math.min(accumulator + frameDt, 0.1);
 

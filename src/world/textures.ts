@@ -27,22 +27,38 @@ export interface TextureLibrary {
 let cached: TextureLibrary | null = null;
 let pbrPromise: Promise<void> | null = null;
 
-function dataTexture(bytes: Uint8Array, srgb: boolean): THREE.DataTexture {
-  const t = new THREE.DataTexture(bytes, 1, 1, THREE.RGBAFormat);
+function neutralTexture(rgba: [number, number, number, number], srgb: boolean, repeat: number): THREE.Texture {
+  const c = document.createElement('canvas');
+  c.width = c.height = 1;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = `rgba(${rgba.join(',')})`;
+  ctx.fillRect(0, 0, 1, 1);
+  const t = new THREE.CanvasTexture(c);
   t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
   t.minFilter = THREE.LinearMipmapLinearFilter;
   t.magFilter = THREE.LinearFilter;
   t.generateMipmaps = true;
+  t.repeat.set(repeat, repeat);
   t.needsUpdate = true;
   return t;
 }
 
 function neutralPbr(repeat: number): PbrMaps {
-  const nor = dataTexture(new Uint8Array([128, 128, 255, 255]), false);
-  const rough = dataTexture(new Uint8Array([255, 255, 255, 255]), false);
-  for (const t of [nor, rough]) t.repeat.set(repeat, repeat);
+  const nor = neutralTexture([128, 128, 255, 255], false, repeat);
+  const rough = neutralTexture([255, 255, 255, 255], false, repeat);
   return { nor, rough };
+}
+
+/**
+ * Подменяет изображение текстуры после асинхронной загрузки PBR-карты.
+ * Новый Source заставляет WebGL заново выделить хранилище под реальный размер,
+ * иначе texSubImage2D пишет 512×512 в старое 1×1 и получает INVALID_VALUE.
+ */
+function replaceTextureImage(target: THREE.Texture, image: HTMLImageElement): void {
+  target.dispose();
+  target.source = new THREE.TextureSource(image);
+  target.needsUpdate = true;
 }
 
 /** Мягкая радиальная alpha-маска для контактных теней. */
@@ -399,8 +415,7 @@ export function loadPbrTextures(): Promise<void> {
     const applyDiffuse = async (surface: PbrSurface, target: THREE.Texture) => {
       try {
         const img = await load(`${base}${surface}/diff.webp`);
-        target.image = img;
-        target.needsUpdate = true;
+        replaceTextureImage(target, img);
       } catch (err) {
         console.warn(`[textures] ${surface}: diff недоступен`, err);
       }
@@ -412,10 +427,8 @@ export function loadPbrTextures(): Promise<void> {
           load(`${base}${surface}/nor.webp`),
           load(`${base}${surface}/rough.webp`),
         ]);
-        maps.nor.image = nor;
-        maps.rough.image = rough;
-        maps.nor.needsUpdate = true;
-        maps.rough.needsUpdate = true;
+        replaceTextureImage(maps.nor, nor);
+        replaceTextureImage(maps.rough, rough);
       } catch (err) {
         console.warn(`[textures] ${surface}: PBR-карты недоступны`, err);
       }

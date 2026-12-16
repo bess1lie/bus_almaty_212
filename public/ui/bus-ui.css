@@ -564,6 +564,20 @@
   letter-spacing: .08em;
 }
 
+.menu-attribution {
+  display: block;
+  margin-top: 6px;
+  font-size: 9px;
+  letter-spacing: .04em;
+  opacity: .8;
+}
+
+.menu-attribution a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 /* Static showcase: HUD and menu shown together only in preview.html. */
 .game-ui[data-preview="all"] .main-menu {
   inset: auto 18px 94px auto;

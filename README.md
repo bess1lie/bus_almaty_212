@@ -9,7 +9,7 @@
 
 ## Статус (ноябрь 2026)
 - [x] Three.js + Rapier физика, CC0-модель автобуса Tevy (LOD0/1/2), 3 ливреи, салон и приборы
-- [x] Город из OSM: 617 тайлов по 2 км, 433 308 частей зданий, 101 325 частей дорог, 3 246 остановок (~106 МБ)
+- [x] Город из OSM: 617 тайлов по 2 км, 433 308 частей зданий, 101 325 частей дорог, 3 246 остановок (~161 МБ JSON, максимальный тайл ~1,9 МБ)
 - [x] Реальные OSM-контуры зданий, фасады с UV по физической высоте, корректная триангуляция крыш
 - [x] Локальные CC0 PBR-текстуры (Poly Haven) для дорог, тротуаров, земли, фасадов и крыш
 - [x] CC0-деревья и фонари через InstancedMesh, фильтрация по контурам зданий
@@ -57,8 +57,8 @@ node --max-old-space-size=12000 tools/build-city.mjs data/raw/kazakhstan-latest.
 Vite 8 + TypeScript + Three.js 0.187 + Rapier 0.21 (WASM). UI — CSS из UI Kit. Ассеты — процедурные GLB. Хостинг — GitHub Pages.
 
 ## Лицензии
-- Код: MIT
+- Код: MIT (см. [LICENSE](LICENSE))
 - Карта: © OpenStreetMap contributors (ODbL)
-- Модели/иконки: CC0 / свои (поставлены ChatGPT)
+- Модели/текстуры: CC0 и другие лицензии из [docs/licenses/assets.md](docs/licenses/assets.md) (Tevy, Poly Haven, Quaternius, Basis, meshopt)
 
-Подробный план — в папке `/home/bess1lie/.opencode/plan/route-212/`.
+Подробный план и статус — в [ROADMAP.md](ROADMAP.md) и [PLAN.md](PLAN.md).

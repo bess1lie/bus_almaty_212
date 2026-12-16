@@ -1,7 +1,7 @@
-import { chromium } from '/home/bess1lie/bus_almaty_212/node_modules/playwright-core/index.mjs';
+import { chromium } from 'playwright-core';
 import fs from 'node:fs';
 
-const OUT = process.argv[2] ?? '/home/bess1lie/bus_almaty_212/docs/visual-overhaul/before';
+const OUT = process.argv[2] ?? 'docs/visual-overhaul/before';
 const SIZE = process.argv[3] ?? '1920x1080';
 const [w, h] = SIZE.split('x').map(Number);
 fs.mkdirSync(OUT, { recursive: true });

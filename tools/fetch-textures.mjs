@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 
-const OUT = '/home/bess1lie/bus_almaty_212/public/textures/pbr';
+const OUT = 'public/textures/pbr';
 const SETS = {
   asphalt: 'asphalt_01',
   sidewalk: 'concrete_pavement_02',

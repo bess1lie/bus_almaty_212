@@ -1,4 +1,4 @@
-import { chromium } from '/home/bess1lie/bus_almaty_212/node_modules/playwright-core/index.mjs';
+import { chromium } from 'playwright-core';
 import fs from 'node:fs';
 const OUT = '/tmp/opencode/tonemap';
 fs.mkdirSync(OUT, { recursive: true });

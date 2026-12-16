@@ -1,0 +1,104 @@
+/**
+ * Тесты трафика и пешеходов без браузера.
+ * Запуск: node --experimental-strip-types tools/test-traffic.mjs
+ */
+import * as THREE from 'three';
+import { createTraffic } from '../src/world/traffic.ts';
+
+let failures = 0;
+function check(name, ok, detail = '') {
+  if (ok) console.log('PASS', name, detail);
+  else { console.error('FAIL', name, detail); failures++; }
+}
+
+// Одна длинная двусторонняя дорога вдоль X.
+const nodes = [[0, 0], [500, 0]];
+const edges = [{ id: 1, a: 0, b: 1, oneWay: false, speed: 50, lanes: 2 }];
+const graph = {
+  nodes,
+  edges,
+  neighbors(node) { return edges.filter((e) => e.a === node || e.b === node); },
+  nearest(x, z) {
+    let best = -1;
+    let bd = Infinity;
+    for (let i = 0; i < nodes.length; i++) {
+      const d = (nodes[i][0] - x) ** 2 + (nodes[i][1] - z) ** 2;
+      if (d < bd) { bd = d; best = i; }
+    }
+    return best;
+  },
+};
+
+const scene = new THREE.Scene();
+const traffic = createTraffic(scene, graph);
+const player = new THREE.Vector3(250, 1.5, 0);
+const playerForward = new THREE.Vector3(1, 0, 0);
+const matrix = new THREE.Matrix4();
+const position = new THREE.Vector3();
+const quaternion = new THREE.Quaternion();
+const scale = new THREE.Vector3();
+
+function carPositions() {
+  const mesh = scene.getObjectByName('traffic-cars');
+  const out = [];
+  for (let i = 0; i < mesh.count; i++) {
+    mesh.getMatrixAt(i, matrix);
+    matrix.decompose(position, quaternion, scale);
+    const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(quaternion);
+    out.push({ x: position.x, z: position.z, fx: forward.x, fz: forward.z });
+  }
+  return out;
+}
+
+function pedPositions() {
+  const mesh = scene.getObjectByName('traffic-pedestrians');
+  const out = [];
+  for (let i = 0; i < mesh.count; i++) {
+    mesh.getMatrixAt(i, matrix);
+    matrix.decompose(position, quaternion, scale);
+    out.push({ x: position.x, y: position.y, z: position.z });
+  }
+  return out;
+}
+
+let minBusDistance = Infinity;
+let laneOk = true;
+let roadOk = true;
+let finite = true;
+let pedsBefore = null;
+let pedTravel = 0;
+const dt = 1 / 60;
+
+for (let step = 0; step < 60 * 60; step++) {
+  traffic.update(dt, player, playerForward, false);
+  for (const car of carPositions()) {
+    if (!Number.isFinite(car.x) || !Number.isFinite(car.z)) finite = false;
+    const nearestX = THREE.MathUtils.clamp(car.x, 0, 500);
+    const lateral = car.z;
+    if (Math.abs(lateral) > 6) roadOk = false;
+    const right = { x: -car.fz, z: car.fx };
+    const side = (car.x - nearestX) * right.x + lateral * right.z;
+    if (side < 2.5 || side > 3.9) laneOk = false;
+    minBusDistance = Math.min(minBusDistance, Math.hypot(car.x - player.x, car.z - player.z));
+  }
+  if (step === 120) pedsBefore = pedPositions();
+  if (step === 240 && pedsBefore) {
+    const now = pedPositions();
+    for (let i = 0; i < Math.min(now.length, pedsBefore.length); i++) {
+      pedTravel = Math.max(pedTravel, Math.hypot(now[i].x - pedsBefore[i].x, now[i].z - pedsBefore[i].z));
+    }
+  }
+}
+
+const stats = traffic.getStats();
+check('машины заспавнились', stats.cars > 0, `cars=${stats.cars}`);
+check('пешеходы заспавнились', stats.pedestrians > 0, `peds=${stats.pedestrians}`);
+check('машины на проезжей части', roadOk);
+check('машины держат правую полосу', laneOk);
+check('машины не врезаются в автобус', minBusDistance > 3, `min=${minBusDistance.toFixed(2)} м`);
+check('пешеходы идут, а не стоят', pedTravel > 0.5, `max=${pedTravel.toFixed(2)} м за 2 с`);
+check('нет NaN в матрицах', finite);
+
+traffic.dispose();
+if (failures > 0) process.exitCode = 1;
+else console.log('ALL TRAFFIC TESTS PASSED');

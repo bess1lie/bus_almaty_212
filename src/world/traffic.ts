@@ -1,21 +1,20 @@
 /**
  * traffic.ts — дешёвый «живой» трафик и пешеходы вокруг игрока.
  *
- * Никаких OSM-данных, текстур и внешних библиотек. Дороги — виртуальная
- * детерминированная сетка с шагом BLOCK метров, привязанная к мировым
- * координатам (X — восток, Z — юг). Машины едут по двум полосам каждой
- * дороги (правостороннее движение), пешеходы стоят у «остановок» на
- * перекрёстках — всегда вне проезжей части.
+ * Машины и пешеходы движутся только по реальному OSM-графу города:
+ * - машины держатся правой полосы, соблюдают ограничение скорости ребра
+ *   и тормозят перед автобусом и друг другом;
+ * - пешеходы идут по тротуару вдоль рёбер, разворачиваются на тупиках
+ *   и покачиваются в такт шагу.
  *
  * Бюджет (desktop, 16 машин / 30 пешеходов):
  *   кузов 24 tris × 16 = 384
  *   фары/фонари 8 tris × 16 = 128
  *   пешеход 40 tris × 30 = 1200
  *   ИТОГО ~1712 треугольников, 3 draw call'а (2 днём — фары скрыты).
- * Мобильный (userAgent): 6 машин / 16 пешеходов, ~830 tris, те же 3 вызова.
  *
- * update() не выделяет память: все состояния лежат в типизированных
- * массивах, матрицы собираются одним переиспользуемым Object3D.
+ * update() не создаёт новые объекты на каждом кадре: состояние лежит
+ * в типизированных массивах, матрицы собираются одним Object3D.
  */
 
 import * as THREE from 'three';
@@ -33,9 +32,7 @@ export interface TrafficController {
 }
 
 // --- Мировая раскладка ---
-const BLOCK = 120;             // шаг сетки дорог, м
 const LANE_OFFSET = 3.2;       // смещение полосы от оси дороги, м
-const ROAD_HALF = 9;           // полуширина проезжей части, м
 const CAR_Y = 0.06;            // высота колёс над нулём, м
 const PED_Y = 0.07;            // высота подошв (уровень тротуара), м
 const CAR_HIDE_SQ = 500 * 500; // дальше — не рисуем
@@ -132,6 +129,23 @@ function buildPedestrian(): THREE.BufferGeometry {
   ]);
 }
 
+type GraphCar = {
+  ax: number;
+  az: number;
+  ux: number;
+  uz: number;
+  off: number;
+  t: number;
+  length: number;
+  edgeId: number;
+  oneWay: boolean;
+  speedLimit: number;
+};
+
+function damp(current: number, target: number, lambda: number, dt: number): number {
+  return current + (target - current) * (1 - Math.exp(-lambda * dt));
+}
+
 export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficController {
   const isMobile = typeof navigator !== 'undefined'
     && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
@@ -147,24 +161,34 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
     return (rngState >>> 0) / 4294967296;
   };
 
-  const carAxis = new Uint8Array(maxCars);   // 0 = вдоль X, 1 = вдоль Z
-  const carLane = new Float32Array(maxCars); // координата полосы (перпендикуляр)
-  const carAlong = new Float32Array(maxCars);// координата вдоль движения
-  const carDir = new Int8Array(maxCars);     // +1 / -1
+  // --- Машины ---
+  const graphCars: Array<GraphCar | null> = new Array(maxCars).fill(null);
   const carSpeed = new Float32Array(maxCars);
+  const carX = new Float32Array(maxCars);
+  const carZ = new Float32Array(maxCars);
+  const carUx = new Float32Array(maxCars);
+  const carUz = new Float32Array(maxCars);
   const carYaw = new Float32Array(maxCars);
-  const graphCars: Array<{ ax: number; az: number; ux: number; uz: number; off: number; t: number; length: number; edgeId: number } | null> = new Array(maxCars).fill(null);
+  const carValid = new Uint8Array(maxCars);
 
-  const pedStopX = new Float32Array(maxPeds);
-  const pedStopZ = new Float32Array(maxPeds);
+  // --- Пешеходы ---
+  const pedEdge = new Int32Array(maxPeds).fill(-1);
+  const pedFrom = new Int32Array(maxPeds);
+  const pedTo = new Int32Array(maxPeds);
+  const pedT = new Float32Array(maxPeds);
+  const pedLen = new Float32Array(maxPeds);
+  const pedSpeed = new Float32Array(maxPeds);
+  const pedOffset = new Float32Array(maxPeds);
+  const pedSide = new Int8Array(maxPeds);
   const pedPhase = new Float32Array(maxPeds);
-  const pedDrift = new Float32Array(maxPeds);
-  const pedRadius = new Float32Array(maxPeds);
   const pedYaw = new Float32Array(maxPeds);
 
-  // Направление движения игрока, обновляется один раз за кадр.
+  // Направление и скорость игрока, обновляются один раз за кадр.
   let forwardX = 0;
   let forwardZ = -1;
+  let playerSpeed = 0;
+  let lastPlayerX = 0;
+  let lastPlayerZ = 0;
 
   const carBodyGeometry = buildCarBody();
   const carLightGeometry = buildCarLights();
@@ -208,51 +232,185 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
   let lastNight: boolean | null = null;
   let disposed = false;
 
+  /** Ограничение скорости ребра: OSM maxspeed в км/ч, иначе городские 40 км/ч. */
+  function edgeSpeedLimit(edge: { speed: number }): number {
+    return edge.speed > 0
+      ? THREE.MathUtils.clamp(edge.speed / 3.6, 5, 20)
+      : 11;
+  }
+
+  /** Смещение тротуара от оси дороги с учётом числа полос. */
+  function edgeSidewalk(edge: { lanes: number }): number {
+    return THREE.MathUtils.clamp(edge.lanes * 3.25 * 0.5 + 2, 4, 10);
+  }
+
+  /** Случайное ребро в кольце расстояний от игрока — трафик не спавнится за горизонтом. */
+  function pickEdgeNear(px: number, pz: number, minD: number, maxD: number) {
+    if (!graph || graph.edges.length === 0) return null;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const edge = graph.edges[Math.floor(rand() * graph.edges.length)];
+      const a = graph.nodes[edge.a];
+      const b = graph.nodes[edge.b];
+      if (!a || !b) continue;
+      const mx = (a[0] + b[0]) * 0.5;
+      const mz = (a[1] + b[1]) * 0.5;
+      const d2 = (mx - px) ** 2 + (mz - pz) ** 2;
+      if (d2 >= minD * minD && d2 <= maxD * maxD) return edge;
+    }
+    return null;
+  }
+
   function spawnCar(i: number, initial: boolean, px: number, pz: number): boolean {
-    // Машины ТОЛЬКО по реальным OSM-рёбрам; без графа остаются скрытыми.
-    if (!graph || graph.edges.length === 0) return false;
-    const edge = graph.edges[Math.floor(rand() * graph.edges.length)];
+    if (!graph) return false;
+    const edge = pickEdgeNear(px, pz, initial ? 0 : 120, initial ? 350 : 650);
+    if (!edge) return false;
     const a = graph.nodes[edge.a];
     const b = graph.nodes[edge.b];
     if (!a || !b) return false;
-    const dx = b[0] - a[0], dz = b[1] - a[1];
-    const len = Math.hypot(dx, dz);
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
     if (!Number.isFinite(len) || len < 2) return false;
 
     const dir = edge.oneWay ? 1 : (rand() < 0.5 ? 1 : -1);
-    const ux = (dx / len) * dir, uz = (dz / len) * dir;
-    const off = LANE_OFFSET;
-    // При движении «назад» стартуем от узла b.
     const start = dir > 0 ? a : b;
-    const t = rand();
-
-    carDir[i] = dir;
-    carSpeed[i] = 8 + rand() * 7;
-    carYaw[i] = Math.atan2(-ux, -uz);
-    carLane[i] = start[0];
-    carAlong[i] = start[1];
-    graphCars[i] = { ax: start[0], az: start[1], ux, uz, off, t, length: len, edgeId: edge.id };
-    void px; void pz; void initial; void carAxis;
+    graphCars[i] = {
+      ax: start[0],
+      az: start[1],
+      ux: ((b[0] - a[0]) / len) * dir,
+      uz: ((b[1] - a[1]) / len) * dir,
+      off: LANE_OFFSET,
+      t: rand() * 0.8,
+      length: len,
+      edgeId: edge.id,
+      oneWay: edge.oneWay,
+      speedLimit: edgeSpeedLimit(edge),
+    };
+    carSpeed[i] = graphCars[i]!.speedLimit * (0.5 + rand() * 0.4);
+    carValid[i] = 0;
     return true;
   }
 
-  function spawnPed(i: number, initial: boolean, px: number, pz: number): void {
-    let gx = Math.round(px / BLOCK) + Math.floor(rand() * 5) - 2;
-    let gz = Math.round(pz / BLOCK) + Math.floor(rand() * 5) - 2;
-    if (!initial) {
-      gx += Math.round(forwardX * 1.5);
-      gz += Math.round(forwardZ * 1.5);
+  /** Продолжение маршрута от конечного узла; при тупике — разворот или респавн. */
+  function continueCar(i: number, px: number, pz: number): boolean {
+    const gc = graphCars[i];
+    if (!gc || !graph) return false;
+    const endX = gc.ax + gc.ux * gc.length;
+    const endZ = gc.az + gc.uz * gc.length;
+    const endNode = graph.nearest(endX, endZ);
+
+    let best: { edge: (typeof graph.edges)[number]; other: number; dx: number; dz: number; len: number } | null = null;
+    let bestDot = -2;
+    if (endNode >= 0) {
+      for (const edge of graph.neighbors(endNode)) {
+        if (edge.id === gc.edgeId) continue;
+        const other = edge.a === endNode ? edge.b : edge.a;
+        const node = graph.nodes[other];
+        if (!node) continue;
+        const dx = node[0] - endX;
+        const dz = node[1] - endZ;
+        const len = Math.hypot(dx, dz);
+        if (len < 1) continue;
+        const dot = (dx / len) * gc.ux + (dz / len) * gc.uz;
+        if (dot > bestDot) {
+          bestDot = dot;
+          best = { edge, other, dx, dz, len };
+        }
+      }
     }
-    // Остановка — угол перекрёстка: сдвинуты по обеим осям на ROAD_HALF+3 м,
-    // блуждание до 2.1 м не выводит пешехода на проезжую часть.
-    const offX = ROAD_HALF + 3 + rand() * 1.5;
-    const offZ = ROAD_HALF + 3 + rand() * 1.5;
-    pedStopX[i] = gx * BLOCK + (rand() < 0.5 ? 1 : -1) * offX;
-    pedStopZ[i] = gz * BLOCK + (rand() < 0.5 ? 1 : -1) * offZ;
-    pedRadius[i] = rand() < 0.4 ? 0 : 0.8 + rand() * 1.3; // часть просто стоит
-    pedDrift[i] = 0.15 + rand() * 0.3;
+
+    if (best && bestDot > -0.6) {
+      graphCars[i] = {
+        ax: endX, az: endZ,
+        ux: best.dx / best.len, uz: best.dz / best.len,
+        off: gc.off, t: 0, length: best.len,
+        edgeId: best.edge.id,
+        oneWay: best.edge.oneWay,
+        speedLimit: edgeSpeedLimit(best.edge),
+      };
+      return true;
+    }
+    if (!gc.oneWay) {
+      graphCars[i] = {
+        ...gc, ax: endX, az: endZ,
+        ux: -gc.ux, uz: -gc.uz, t: 0,
+      };
+      return true;
+    }
+    return spawnCar(i, false, px, pz);
+  }
+
+  function assignPed(i: number, initial: boolean, px: number, pz: number): boolean {
+    if (!graph || graph.edges.length === 0) return false;
+    const radius = initial ? 160 : 130;
+    const node = graph.nearest(
+      px + (rand() - 0.5) * radius * 2,
+      pz + (rand() - 0.5) * radius * 2,
+    );
+    if (node < 0) return false;
+    const options = graph.neighbors(node);
+    if (options.length === 0) return false;
+    const edge = options[Math.floor(rand() * options.length)];
+    const to = edge.a === node ? edge.b : edge.a;
+    const a = graph.nodes[node];
+    const b = graph.nodes[to];
+    if (!a || !b) return false;
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (len < 1) return false;
+
+    pedEdge[i] = edge.id;
+    pedFrom[i] = node;
+    pedTo[i] = to;
+    pedT[i] = rand();
+    pedLen[i] = len;
+    pedSpeed[i] = 1.1 + rand() * 0.7;
+    pedOffset[i] = edgeSidewalk(edge);
+    pedSide[i] = rand() < 0.5 ? -1 : 1;
     pedPhase[i] = rand() * Math.PI * 2;
-    pedYaw[i] = rand() * Math.PI * 2;
+    pedYaw[i] = 0;
+    return true;
+  }
+
+  /** Пешеход дошёл до узла: идём дальше по возможности прямо, иначе разворот. */
+  function advancePed(i: number): void {
+    if (!graph) return;
+    const at = pedTo[i];
+    const previous = pedFrom[i];
+    const a = graph.nodes[previous];
+    const b = graph.nodes[at];
+    if (!a || !b) return;
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    const ux = (b[0] - a[0]) / len;
+    const uz = (b[1] - a[1]) / len;
+
+    let best: { edge: (typeof graph.edges)[number]; other: number; len: number } | null = null;
+    let bestDot = -2;
+    for (const edge of graph.neighbors(at)) {
+      if (edge.id === pedEdge[i]) continue;
+      const other = edge.a === at ? edge.b : edge.a;
+      const node = graph.nodes[other];
+      if (!node) continue;
+      const dx = node[0] - b[0];
+      const dz = node[1] - b[1];
+      const l = Math.hypot(dx, dz);
+      if (l < 1) continue;
+      const dot = (dx / l) * ux + (dz / l) * uz;
+      if (dot > bestDot) {
+        bestDot = dot;
+        best = { edge, other, len: l };
+      }
+    }
+
+    if (best && bestDot > -0.5) {
+      pedEdge[i] = best.edge.id;
+      pedFrom[i] = at;
+      pedTo[i] = best.other;
+      pedLen[i] = best.len;
+      pedOffset[i] = edgeSidewalk(best.edge);
+    } else {
+      pedFrom[i] = at;
+      pedTo[i] = previous;
+      pedLen[i] = len;
+    }
+    pedT[i] = 0;
   }
 
   function update(
@@ -271,6 +429,12 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
       forwardX = fx / len;
       forwardZ = fz / len;
     }
+    if (step > 0) {
+      const measured = Math.hypot(playerPos.x - lastPlayerX, playerPos.z - lastPlayerZ) / step;
+      playerSpeed = damp(playerSpeed, Math.min(25, measured), 6, step);
+    }
+    lastPlayerX = playerPos.x;
+    lastPlayerZ = playerPos.z;
 
     if (night !== lastNight) {
       lastNight = night;
@@ -279,11 +443,11 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
     }
 
     if (!initialized) {
-      for (let i = 0; i < maxPeds; i++) spawnPed(i, true, playerPos.x, playerPos.z);
+      for (let i = 0; i < maxPeds; i++) assignPed(i, true, playerPos.x, playerPos.z);
       initialized = true;
     }
 
-    // --- Машины (только по OSM-графу, без fallback-сетки) ---
+    // --- Машины ---
     if (graph && graph.edges.length > 0) {
       for (let i = 0; i < maxCars; i++) {
         if (!graphCars[i]) spawnCar(i, true, playerPos.x, playerPos.z);
@@ -293,54 +457,57 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
     let carCount = 0;
     for (let i = 0; i < maxCars; i++) {
       let gc = graphCars[i];
-      if (!gc) continue; // машин без валидного ребра не рисуем
+      if (!gc) continue;
       gc.t += (carSpeed[i] * step) / gc.length;
-      if (gc.t >= 1 && graph) {
-        // Продолжаем по соседнему ребру от конечного узла
-        const endNode = graph.nearest(
-          gc.ax + gc.ux * gc.length,
-          gc.az + gc.uz * gc.length,
-        );
-        const nextEdge = endNode >= 0
-          ? graph.neighbors(endNode).find((e) => e.id !== gc!.edgeId && e.a === endNode)
-          : undefined;
-        if (nextEdge && graph.nodes[nextEdge.b]) {
-          const na = graph.nodes[nextEdge.a];
-          const nb = graph.nodes[nextEdge.b];
-          const ndx = nb[0] - na[0], ndz = nb[1] - na[1];
-          const nlen = Math.hypot(ndx, ndz);
-          if (nlen >= 2) {
-            graphCars[i] = {
-              ax: na[0], az: na[1],
-              ux: ndx / nlen, uz: ndz / nlen,
-              off: gc.off, t: 0, length: nlen, edgeId: nextEdge.id,
-            };
-            gc = graphCars[i];
-            if (!gc) continue;
-          } else if (!spawnCar(i, false, playerPos.x, playerPos.z)) { graphCars[i] = null; continue; }
-        } else if (!spawnCar(i, false, playerPos.x, playerPos.z)) { graphCars[i] = null; continue; }
-      } else if (gc.t >= 1) {
-        graphCars[i] = null;
-        continue;
+      if (gc.t >= 1) {
+        if (!continueCar(i, playerPos.x, playerPos.z)) {
+          graphCars[i] = null;
+          continue;
+        }
+        gc = graphCars[i];
+        if (!gc) continue;
       }
+
       const distance = gc.t * gc.length;
-      const nx = -gc.uz, nz = gc.ux;
+      const nx = -gc.uz;
+      const nz = gc.ux;
       const x = gc.ax + gc.ux * distance + nx * gc.off;
       const z = gc.az + gc.uz * distance + nz * gc.off;
+      carX[i] = x;
+      carZ[i] = z;
+      carUx[i] = gc.ux;
+      carUz[i] = gc.uz;
       carYaw[i] = Math.atan2(-gc.ux, -gc.uz);
+      carValid[i] = 1;
 
       const dx = x - playerPos.x;
       const dz = z - playerPos.z;
       const d2 = dx * dx + dz * dz;
-
       if (d2 > CAR_RESPAWN_SQ) {
-        if (!spawnCar(i, false, playerPos.x, playerPos.z)) { graphCars[i] = null; continue; }
+        if (!spawnCar(i, false, playerPos.x, playerPos.z)) graphCars[i] = null;
         continue;
       }
-      if (d2 > CAR_HIDE_SQ) continue; // компакция instance-индексов скрывает машину
+      if (d2 > CAR_HIDE_SQ) continue;
 
-      // Раньше здесь машину «отталкивали» от автобуса на 3.5 м — это выносило
-      // её с проезжей части на тротуар. Оставляем строго на полосе.
+      // Простое следование: тормозим перед автобусом и попутными машинами.
+      const car = gc;
+      let target = car.speedLimit;
+      const consider = (ox: number, oz: number, ovx: number, ovz: number, ospeed: number) => {
+        const ddx = ox - x;
+        const ddz = oz - z;
+        const ahead = ddx * car.ux + ddz * car.uz;
+        const side = Math.abs(ddx * -car.uz + ddz * car.ux);
+        if (ahead <= 0.5 || ahead > 30 || side > 3.2) return;
+        if (ovx * car.ux + ovz * car.uz < 0.25) return;
+        const safe = Math.max(0, (ahead - 5) * 1.2 + ospeed * 0.5);
+        if (safe < target) target = safe;
+      };
+      consider(playerPos.x, playerPos.z, forwardX, forwardZ, playerSpeed);
+      for (let j = 0; j < maxCars; j++) {
+        if (j === i || !graphCars[j] || !carValid[j]) continue;
+        consider(carX[j], carZ[j], carUx[j], carUz[j], carSpeed[j]);
+      }
+      carSpeed[i] = damp(carSpeed[i], target, target < carSpeed[i] ? 4 : 1.2, step);
 
       scratch.position.set(x, CAR_Y, z);
       scratch.rotation.set(0, carYaw[i], 0);
@@ -355,25 +522,38 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
     carMesh.instanceMatrix.needsUpdate = true;
     if (night) lightMesh.instanceMatrix.needsUpdate = true;
 
-    // --- Пешеходы ---
+    // --- Пешеходы: тротуар вдоль OSM-рёбер, шаг с покачиванием ---
     let pedCount = 0;
     for (let i = 0; i < maxPeds; i++) {
-      pedPhase[i] += pedDrift[i] * step;
-      let x = pedStopX[i] + Math.sin(pedPhase[i]) * pedRadius[i];
-      let z = pedStopZ[i] + Math.cos(pedPhase[i] * 0.8) * pedRadius[i];
-      let dx = x - playerPos.x;
-      let dz = z - playerPos.z;
-      if (dx * dx + dz * dz > PED_RESPAWN_SQ) {
-        spawnPed(i, false, playerPos.x, playerPos.z);
-        x = pedStopX[i];
-        z = pedStopZ[i];
-        dx = x - playerPos.x;
-        dz = z - playerPos.z;
+      if (!graph || pedLen[i] <= 0) {
+        if (!assignPed(i, true, playerPos.x, playerPos.z)) continue;
       }
-      if (dx * dx + dz * dz > PED_HIDE_SQ) continue;
+      pedT[i] += (pedSpeed[i] * step) / pedLen[i];
+      if (pedT[i] >= 1) advancePed(i);
 
-      scratch.position.set(x, PED_Y, z);
-      scratch.rotation.set(0, pedYaw[i], 0);
+      const a = graph?.nodes[pedFrom[i]];
+      const b = graph?.nodes[pedTo[i]];
+      if (!a || !b) continue;
+      const ux = (b[0] - a[0]) / pedLen[i];
+      const uz = (b[1] - a[1]) / pedLen[i];
+      const walked = pedT[i] * pedLen[i];
+      const x = a[0] + ux * walked + -uz * pedOffset[i] * pedSide[i];
+      const z = a[1] + uz * walked + ux * pedOffset[i] * pedSide[i];
+      pedYaw[i] = Math.atan2(-ux, -uz);
+
+      const dx = x - playerPos.x;
+      const dz = z - playerPos.z;
+      if (dx * dx + dz * dz > PED_RESPAWN_SQ) {
+        assignPed(i, false, playerPos.x, playerPos.z);
+        continue;
+      }
+      if ((x - playerPos.x) ** 2 + (z - playerPos.z) ** 2 > PED_HIDE_SQ) continue;
+
+      pedPhase[i] += step * pedSpeed[i] * 5.5;
+      const bob = Math.abs(Math.sin(pedPhase[i])) * 0.045;
+      const sway = Math.sin(pedPhase[i]) * 0.035;
+      scratch.position.set(x, PED_Y + bob, z);
+      scratch.rotation.set(0, pedYaw[i], sway);
       scratch.scale.set(1, 1, 1);
       scratch.updateMatrix();
       pedMesh.setMatrixAt(pedCount, scratch.matrix);

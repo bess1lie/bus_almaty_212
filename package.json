@@ -8,7 +8,8 @@
     "preview": "vite preview",
     "lint": "eslint . --ext ts,js --report-unused-disable-directives --max-warnings 0",
     "test:geometry": "node --experimental-strip-types tools/test-building-geometry.mjs",
-    "test:drive": "node --experimental-strip-types tools/test-drive-model.mjs"
+    "test:drive": "node --experimental-strip-types tools/test-drive-model.mjs",
+    "test:traffic": "node --experimental-strip-types tools/test-traffic.mjs"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.21.0",

@@ -40,37 +40,50 @@ function required(root: THREE.Object3D, name: string): THREE.Object3D {
 }
 
 /**
- * Ось рулевой колонки в пространстве root: берём локальную ось узла руля,
- * наиболее близкую к направлению «к водителю». Без этого руль вращался
- * вокруг мировой Z и кувыркался вместо поворота.
+ * Габариты поддерева в локальных координатах узла (без мирового поворота).
+ * Нужны, чтобы найти настоящую нормаль руля: у него это ось наименьшей толщины.
+ */
+function localBounds(node: THREE.Object3D): THREE.Box3 {
+  node.updateMatrixWorld(true);
+  const box = new THREE.Box3();
+  const inverseNode = new THREE.Matrix4().copy(node.matrixWorld).invert();
+  const relative = new THREE.Matrix4();
+  node.traverse((child) => {
+    if (!(child instanceof THREE.Mesh)) return;
+    child.geometry.computeBoundingBox();
+    const bb = child.geometry.boundingBox;
+    if (!bb) return;
+    relative.multiplyMatrices(inverseNode, child.matrixWorld);
+    box.union(bb.clone().applyMatrix4(relative));
+  });
+  return box;
+}
+
+/**
+ * Ось рулевой колонки в пространстве root: нормаль руля (наименьшая
+ * толщина геометрии), направленная в сторону водителя.
  */
 function computeSteerAxis(
   root: THREE.Object3D,
   wheel: THREE.Object3D,
   driverAnchor: THREE.Object3D,
 ): THREE.Vector3 {
+  const size = localBounds(wheel).getSize(new THREE.Vector3());
+  const localNormal = new THREE.Vector3();
+  if (size.x <= size.y && size.x <= size.z) localNormal.set(1, 0, 0);
+  else if (size.y <= size.z) localNormal.set(0, 1, 0);
+  else localNormal.set(0, 0, 1);
+
   const wheelWorld = wheel.getWorldPosition(new THREE.Vector3());
   const wheelLocal = root.worldToLocal(wheelWorld.clone());
   const rootInverse = root.getWorldQuaternion(new THREE.Quaternion()).invert();
   const wheelInRoot = rootInverse.multiply(wheel.getWorldQuaternion(new THREE.Quaternion()));
+
+  const axis = localNormal.applyQuaternion(wheelInRoot).normalize();
   const toDriver = driverAnchor.position.clone().sub(wheelLocal);
   if (toDriver.lengthSq() < 1e-6) toDriver.set(0, 0, 1);
-  toDriver.normalize();
-
-  const candidates = [
-    new THREE.Vector3(1, 0, 0),
-    new THREE.Vector3(0, 1, 0),
-    new THREE.Vector3(0, 0, 1),
-  ].map((axis) => axis.applyQuaternion(wheelInRoot).normalize());
-
-  let best = candidates[0];
-  let bestDot = Math.abs(best.dot(toDriver));
-  for (const axis of candidates.slice(1)) {
-    const dot = Math.abs(axis.dot(toDriver));
-    if (dot > bestDot) { best = axis; bestDot = dot; }
-  }
-  if (best.dot(toDriver) < 0) best.negate();
-  return best;
+  if (axis.dot(toDriver.normalize()) < 0) axis.negate();
+  return axis;
 }
 
 function tuneMaterials(root: THREE.Object3D, livery: ModernBusLivery): void {

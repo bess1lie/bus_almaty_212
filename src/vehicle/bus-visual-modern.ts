@@ -6,7 +6,7 @@ import type { RigidBody } from '@dimforge/rapier3d-compat';
 import type { BusVisualLike, BusVisualTelemetry } from './bus-visual';
 
 const WHEEL_RADIUS = 0.42;
-const MAX_FRONT_STEER_RAD = 0.42;
+const MAX_FRONT_STEER_RAD = 0.55;
 // Полный ход руля 960° (2,67 оборота) — как у городского автобуса.
 // steer нормализован в -1..1, поэтому на сторону приходится половина.
 const STEERING_WHEEL_LOCK_DEG = 960;
@@ -183,21 +183,21 @@ export async function createModernBusVisual(
   scene.add(root);
   root.updateWorldMatrix(true, true);
 
-  // Кабина водителя: чуть выше и позади руля.
+  // Кабина водителя: уровень глаз выше руля и чуть позади него.
   const steeringNode = required(model, 'steering_wheel');
   const steeringWorld = steeringNode.getWorldPosition(new THREE.Vector3());
   const cabinAnchor = new THREE.Group();
   cabinAnchor.name = 'camera_driver';
   cabinAnchor.position.copy(root.worldToLocal(steeringWorld.clone()));
   cabinAnchor.position.x -= 0.02;
-  cabinAnchor.position.y += 0.18;
-  cabinAnchor.position.z += 0.55;
+  cabinAnchor.position.y += 0.28;
+  cabinAnchor.position.z += 0.60;
   root.add(cabinAnchor);
 
   const yawRig = new THREE.Group();
   const pitchRig = new THREE.Group();
   const cameraMount = new THREE.Group();
-  cameraMount.rotation.x = -0.08; // чуть вниз — дорога и приборы остаются в кадре
+  cameraMount.rotation.x = -0.10; // чуть вниз — дорога и приборы остаются в кадре
   const rollRig = new THREE.Group();
   cabinAnchor.add(yawRig);
   yawRig.add(pitchRig);
@@ -231,6 +231,34 @@ export async function createModernBusVisual(
   const wheelRr = makePivot('wheel_RR');
   const steerPivot = makePivot('steering_wheel');
   const steerAxis = computeSteerAxis(root, steeringNode, cabinAnchor);
+
+  // Руль в модели установлен на 180° относительно водителя.
+  steeringNode.quaternion.premultiply(
+    new THREE.Quaternion().setFromAxisAngle(steerAxis, Math.PI),
+  );
+  steeringNode.updateWorldMatrix(true, true);
+
+  // Доработка руля: ступица и верхняя метка, чтобы поворот на 960° читался.
+  const wheelSize = new THREE.Box3().setFromObject(steeringNode).getSize(new THREE.Vector3());
+  const wheelRadius = Math.max(wheelSize.x, wheelSize.z) * 0.5;
+  const wheelUp = new THREE.Vector3(0, 1, 0).projectOnPlane(steerAxis).normalize();
+  const wheelRight = new THREE.Vector3().crossVectors(wheelUp, steerAxis).normalize();
+  const hubMaterial = new THREE.MeshStandardMaterial({
+    color: '#1B2428', roughness: 0.5, metalness: 0.3,
+  });
+  const markerMaterial = new THREE.MeshStandardMaterial({
+    color: '#C25B4A', roughness: 0.45, emissive: '#5A1F18', emissiveIntensity: 0.3,
+  });
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.04, 20), hubMaterial);
+  hub.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), steerAxis);
+  steerPivot.node.add(hub);
+  const marker = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.022, 0.014), markerMaterial);
+  marker.position.copy(wheelUp).multiplyScalar(wheelRadius * 0.92);
+  marker.quaternion.setFromRotationMatrix(
+    new THREE.Matrix4().makeBasis(wheelRight, wheelUp, steerAxis),
+  );
+  steerPivot.node.add(marker);
+
   const doorFrontA = makePivot('door_front_a');
   const doorFrontB = makePivot('door_front_b');
   const doorMid = makePivot('door_mid');

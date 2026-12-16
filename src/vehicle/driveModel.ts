@@ -121,7 +121,7 @@ export const DEFAULT_DRIVE_CONFIG: DriveConfig = {
     frontalArea: 6.5,
     dragCoefficient: 0.65,
     rollingResistance: 0.01,
-    maxSteer: 0.52,
+    maxSteer: 0.65,
     steerRate: 3.2,
     steerReturnRate: 4.2,
     frontCornering: 340000,

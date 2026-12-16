@@ -74,6 +74,8 @@ export interface StreetPropsController {
 const TILE_SIZE = 2000;
 const VIEW_DISTANCE = 600;
 const VIEW_DISTANCE_SQ = VIEW_DISTANCE * VIEW_DISTANCE;
+// Глобальные лимиты применяются к ВИДИМЫМ инстансам, а не к кандидатам:
+// иначе далёкие тайлы съедают бюджет и рядом с игроком остаются единицы.
 const MAX_TREES = 1500;
 const MAX_LAMPS = 400;
 const MAX_POINT_LIGHTS = 5;
@@ -85,18 +87,16 @@ const DETAIL_LAMP_CAPACITY = 8;
 const DETAIL_TREE_TRIANGLE_BUDGET = 36_000;
 const DETAIL_LAMP_TRIANGLE_BUDGET = 8_000;
 const MAX_STOP_INSTANCES = 128;
-const MAX_SIDEWALK_INSTANCES = 12_000;
+const MAX_SIDEWALK_INSTANCES = 40_000;
 const MAX_LINE_SEGMENTS = 24_000;
 const ROAD_Y = 0.085;
 const SIDEWALK_Y = 0.06;
 const EPSILON = 1e-5;
 
-const TREE_GREEN = ['#477D50', '#568D59', '#6A9B61'];
-const TREE_GREEN_COLORS = TREE_GREEN.map((color) => new THREE.Color(color));
-const TREE_TRUNK = '#72513B';
 const LAMP_METAL = '#414B50';
 const LAMP_WARM = '#F3C77B';
 const ROAD_LINE_COLOR = '#F1EEE5';
+const TREE_BILLBOARD_KEYS = ['oak', 'broad', 'pine'] as const;
 
 interface WorldRoad {
   id: string;
@@ -115,8 +115,6 @@ interface TreeCandidate {
   x: number;
   z: number;
   height: number;
-  crownRadius: number;
-  shade: number;
   seed: number;
 }
 
@@ -157,7 +155,10 @@ interface RuntimeTileData {
   roads: WorldRoad[];
   greenZones: THREE.Vector2[][];
   stops: StopCandidate[];
-  buildingBoxes: Array<{ minX: number; maxX: number; minZ: number; maxZ: number }>;
+  buildingShapes: Array<{
+    points: THREE.Vector2[];
+    minX: number; maxX: number; minZ: number; maxZ: number;
+  }>;
 }
 
 interface FlattenedModel {
@@ -227,40 +228,57 @@ function pointInPolygon(x: number, z: number, polygon: readonly THREE.Vector2[])
   return inside;
 }
 
-function distancePointToSegmentSq(
-  px: number,
-  pz: number,
-  ax: number,
-  az: number,
-  bx: number,
-  bz: number,
-): number {
-  const dx = bx - ax;
-  const dz = bz - az;
-  const lengthSq = dx * dx + dz * dz;
-  if (lengthSq < EPSILON) {
-    const ox = px - ax;
-    const oz = pz - az;
-    return ox * ox + oz * oz;
-  }
-  const t = THREE.MathUtils.clamp(((px - ax) * dx + (pz - az) * dz) / lengthSq, 0, 1);
-  const ox = px - (ax + dx * t);
-  const oz = pz - (az + dz * t);
-  return ox * ox + oz * oz;
+// Пространственный индекс дорог: проверка «не на дороге» для дерева/фонаря
+// не должна перебирать все 2000+ дорог тайла.
+const ROAD_CELL = 60;
+const ROAD_QUERY_MARGIN = 12;
+type RoadSegmentEntry = { ax: number; az: number; bx: number; bz: number; half: number };
+type RoadSpatialIndex = Map<string, RoadSegmentEntry[]>;
+
+function roadCellKey(cx: number, cz: number): string {
+  return `${cx}_${cz}`;
 }
 
-function roadDistanceSq(x: number, z: number, roads: readonly WorldRoad[]): number {
-  let best = Number.POSITIVE_INFINITY;
+function buildRoadSpatialIndex(roads: readonly WorldRoad[]): RoadSpatialIndex {
+  const index: RoadSpatialIndex = new Map();
   for (const road of roads) {
-    const exclusion = road.width * 0.5 + 2.5;
-    const exclusionSq = exclusion * exclusion;
+    const half = road.width * 0.5;
     for (let i = 0; i < road.points.length - 1; i++) {
       const a = road.points[i];
       const b = road.points[i + 1];
-      const d = distancePointToSegmentSq(x, z, a.x, a.y, b.x, b.y);
-      if (d < best) best = d;
-      if (best <= exclusionSq) return best;
+      const entry: RoadSegmentEntry = { ax: a.x, az: a.y, bx: b.x, bz: b.y, half };
+      const minX = Math.min(a.x, b.x) - half - ROAD_QUERY_MARGIN;
+      const maxX = Math.max(a.x, b.x) + half + ROAD_QUERY_MARGIN;
+      const minZ = Math.min(a.y, b.y) - half - ROAD_QUERY_MARGIN;
+      const maxZ = Math.max(a.y, b.y) + half + ROAD_QUERY_MARGIN;
+      for (let cx = Math.floor(minX / ROAD_CELL); cx <= Math.floor(maxX / ROAD_CELL); cx++) {
+        for (let cz = Math.floor(minZ / ROAD_CELL); cz <= Math.floor(maxZ / ROAD_CELL); cz++) {
+          const key = roadCellKey(cx, cz);
+          const list = index.get(key);
+          if (list) list.push(entry);
+          else index.set(key, [entry]);
+        }
+      }
     }
+  }
+  return index;
+}
+
+/** Расстояние от точки до края ближайшей дороги; отрицательное — на проезжей части. */
+function roadClearance(index: RoadSpatialIndex, x: number, z: number): number {
+  const list = index.get(roadCellKey(Math.floor(x / ROAD_CELL), Math.floor(z / ROAD_CELL)));
+  if (!list) return Infinity;
+  let best = Infinity;
+  for (const s of list) {
+    const dx = s.bx - s.ax;
+    const dz = s.bz - s.az;
+    const len2 = dx * dx + dz * dz;
+    let t = len2 > 0 ? ((x - s.ax) * dx + (z - s.az) * dz) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    const px = s.ax + dx * t;
+    const pz = s.az + dz * t;
+    const clearance = Math.hypot(x - px, z - pz) - s.half;
+    if (clearance < best) best = clearance;
   }
   return best;
 }
@@ -427,25 +445,25 @@ export function createStreetProps(
   const allStops: StopCandidate[] = [];
   const pointLights: THREE.PointLight[] = [];
 
-  let trunkGeometry: THREE.BufferGeometry;
-  let crownGeometry: THREE.BufferGeometry;
+  const treeBillboardGeometry = new THREE.PlaneGeometry(1, 1);
   let lampPoleGeometry: THREE.BufferGeometry;
   let lampHeadGeometry: THREE.BufferGeometry;
   let sidewalkGeometry: THREE.BufferGeometry;
-  let trunkMaterial: THREE.MeshStandardMaterial;
-  let crownMaterial: THREE.MeshStandardMaterial;
   let lampPoleMaterial: THREE.MeshStandardMaterial;
   let lampHeadMaterial: THREE.MeshStandardMaterial;
   let sidewalkMaterial: THREE.MeshStandardMaterial;
   let lineMaterial: THREE.LineBasicMaterial;
-  let treeTrunks: THREE.InstancedMesh;
-  let treeCrowns: THREE.InstancedMesh;
   let lampPoles: THREE.InstancedMesh;
   let lampHeads: THREE.InstancedMesh;
   let lampPools: THREE.InstancedMesh;
   let sidewalks: THREE.InstancedMesh;
   let roadLines: THREE.LineSegments;
   let linePositionAttribute: THREE.BufferAttribute;
+  const treeBillboards: Array<{
+    mesh: THREE.InstancedMesh;
+    material: THREE.MeshBasicMaterial;
+    texture: THREE.Texture;
+  }> = [];
   let sovietStopMesh: THREE.InstancedMesh | undefined;
   let modernStopMesh: THREE.InstancedMesh | undefined;
   let sovietStopTriangles = 0;
@@ -460,16 +478,12 @@ export function createStreetProps(
   let modelMaterial: THREE.MeshStandardMaterial | null = null;
 
   // Low-poly geometries are deliberately tiny to keep the full module under 30k tris.
-  trunkGeometry = new THREE.CylinderGeometry(0.14, 0.18, 1, 3, 1, true); // 6 tris
-  crownGeometry = new THREE.ConeGeometry(1, 1, 3, 1, true); // 6 side tris, open base
   lampPoleGeometry = new THREE.CylinderGeometry(0.055, 0.075, 1, 3, 1, true); // 6 tris
   lampHeadGeometry = new THREE.ConeGeometry(0.19, 0.32, 3, 1, true); // 6 side tris
   lampHeadGeometry.rotateX(Math.PI); // Cone points down from the lamp head.
   sidewalkGeometry = new THREE.PlaneGeometry(1, 1);
   sidewalkGeometry.rotateX(-Math.PI / 2);
 
-  trunkMaterial = new THREE.MeshStandardMaterial({ color: TREE_TRUNK, roughness: 1, metalness: 0 });
-  crownMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, metalness: 0 });
   lampPoleMaterial = new THREE.MeshStandardMaterial({ color: LAMP_METAL, roughness: 0.9, metalness: 0.25 });
   lampHeadMaterial = new THREE.MeshStandardMaterial({
     color: LAMP_WARM,
@@ -504,8 +518,6 @@ export function createStreetProps(
     return mesh;
   }
 
-  treeTrunks = makeInstanced(trunkGeometry, trunkMaterial, MAX_TREES, 'street-tree-trunks');
-  treeCrowns = makeInstanced(crownGeometry, crownMaterial, MAX_TREES, 'street-tree-crowns');
   lampPoles = makeInstanced(lampPoleGeometry, lampPoleMaterial, MAX_LAMPS, 'street-lamp-poles');
   lampHeads = makeInstanced(lampHeadGeometry, lampHeadMaterial, MAX_LAMPS, 'street-lamp-heads');
   const poolGeo = new THREE.PlaneGeometry(1, 1);
@@ -527,7 +539,7 @@ export function createStreetProps(
   roadLines.name = 'street-road-markings';
   roadLines.frustumCulled = false;
 
-  scene.add(treeTrunks, treeCrowns, lampPoles, lampHeads, lampPools, sidewalks, roadLines);
+  scene.add(lampPoles, lampHeads, lampPools, sidewalks, roadLines);
 
   for (let i = 0; i < MAX_POINT_LIGHTS; i++) {
     const light = new THREE.PointLight(0xffd18a, 6, 34, 2);
@@ -659,15 +671,16 @@ export function createStreetProps(
       }
     }
 
-    const buildingBoxes = (descriptor?.buildings ?? []).map((b) => {
+    const buildingShapes = (descriptor?.buildings ?? []).map((b) => {
+      const points = b.points.map((p) => new THREE.Vector2(p[0], p[1]));
       let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-      for (const p of b.points) {
-        minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
-        minZ = Math.min(minZ, p[1]); maxZ = Math.max(maxZ, p[1]);
+      for (const p of points) {
+        minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+        minZ = Math.min(minZ, p.y); maxZ = Math.max(maxZ, p.y);
       }
-      return { minX, maxX, minZ, maxZ };
+      return { points, minX, maxX, minZ, maxZ };
     }).filter((b) => Number.isFinite(b.minX) && b.maxX > b.minX && b.maxZ > b.minZ);
-    return { key, x, z, roads, greenZones, stops, buildingBoxes };
+    return { key, x, z, roads, greenZones, stops, buildingShapes };
   }
 
   function addLine(ax: number, az: number, bx: number, bz: number): void {
@@ -675,10 +688,20 @@ export function createStreetProps(
   }
 
   function addRoadProps(tile: RuntimeTileData): void {
+    const roadIndex = buildRoadSpatialIndex(tile.roads);
+    // Точная проверка контура здания вместо AABB: повёрнутые дома больше
+    // не «съедают» деревья и фонари на соседних тротуарах.
     const insideBuilding = (x: number, z: number, margin: number): boolean => {
-      for (const b of tile.buildingBoxes) {
-        if (x > b.minX - margin && x < b.maxX + margin &&
-            z > b.minZ - margin && z < b.maxZ + margin) return true;
+      for (const shape of tile.buildingShapes) {
+        if (x < shape.minX - margin || x > shape.maxX + margin ||
+            z < shape.minZ - margin || z > shape.maxZ + margin) continue;
+        if (pointInPolygon(x, z, shape.points)) return true;
+        if (margin > 0) {
+          if (pointInPolygon(x + margin, z, shape.points)) return true;
+          if (pointInPolygon(x - margin, z, shape.points)) return true;
+          if (pointInPolygon(x, z + margin, shape.points)) return true;
+          if (pointInPolygon(x, z - margin, shape.points)) return true;
+        }
       }
       return false;
     };
@@ -710,25 +733,28 @@ export function createStreetProps(
         }
 
         // Solid white edge lines and a 4 m / 8 m dashed centre line.
+        // Узкие служебные проезды не размечаем: иначе город тонет в линиях.
         if (road.markings) {
           const edge = Math.max(0.5, halfRoad - 0.28);
-          for (const side of [-1, 1]) {
-            if (allLines.length < MAX_LINE_SEGMENTS) addLine(
+          if (road.width >= 5) {
+            for (const side of [-1, 1]) addLine(
               a.x + normalX * side * edge,
               a.y + normalZ * side * edge,
               b.x + normalX * side * edge,
               b.y + normalZ * side * edge,
             );
           }
-          for (let d = 0; d < length; d += 12) {
-            const dashEnd = Math.min(length, d + 4);
-            if (dashEnd - d < 0.5) continue;
-            if (allLines.length < MAX_LINE_SEGMENTS) addLine(
-              a.x + dirX * d,
-              a.y + dirZ * d,
-              a.x + dirX * dashEnd,
-              a.y + dirZ * dashEnd,
-            );
+          if (road.width >= 7) {
+            for (let d = 0; d < length; d += 12) {
+              const dashEnd = Math.min(length, d + 4);
+              if (dashEnd - d < 0.5) continue;
+              addLine(
+                a.x + dirX * d,
+                a.y + dirZ * d,
+                a.x + dirX * dashEnd,
+                a.y + dirZ * dashEnd,
+              );
+            }
           }
         }
 
@@ -739,33 +765,35 @@ export function createStreetProps(
           const side = ((lampIndex + segmentIndex + hash32(road.id)) & 1) === 0 ? 1 : -1;
           const pX = a.x + dirX * d + normalX * side * (halfRoad + 3.2);
           const pZ = a.y + dirZ * d + normalZ * side * (halfRoad + 3.2);
-          if (insideBuilding(pX, pZ, 1.0)) continue;
+          if (insideBuilding(pX, pZ, 0.35)) continue;
+          if (roadClearance(roadIndex, pX, pZ) < 1.2) continue;
           const seed = hash32(`${road.id}:lamp:${segmentIndex}:${lampIndex}`);
+          const inwardX = -normalX * side;
+          const inwardZ = -normalZ * side;
           allLamps.push({
             x: pX,
             z: pZ,
             height: 5.8 + random01(seed, 1) * 1.1,
-            yaw: Math.atan2(-dirX, -dirZ),
+            yaw: Math.atan2(inwardX, inwardZ),
             seed,
           });
         }
 
-        // Trees stand outside the road edge. If OSM green polygons exist, they are mandatory.
-        const treeSpacing = 18 + random01(hash32(`${road.id}:tree-spacing:${segmentIndex}`)) * 5;
+        // Деревья вдоль дороги. Зелёные зоны желательны, но не обязательны:
+        // раньше жёсткий фильтр оставлял почти пустой город.
+        const treeSpacing = 16 + random01(hash32(`${road.id}:tree-spacing:${segmentIndex}`)) * 5;
         for (let d = 8, treeIndex = 0; d < length - 5; d += treeSpacing, treeIndex++) {
           const side = ((treeIndex + segmentIndex + hash32(road.id)) & 1) === 0 ? 1 : -1;
           const seed = hash32(`${tile.key}:${road.id}:tree:${segmentIndex}:${treeIndex}`);
           const offset = halfRoad + 4.5 + random01(seed, 2) * 4.0;
           const x = a.x + dirX * d + normalX * side * offset;
           const z = a.y + dirZ * d + normalZ * side * offset;
-          if (tile.greenZones.length > 0 && !tile.greenZones.some((polygon) => pointInPolygon(x, z, polygon))) continue;
-          if (insideBuilding(x, z, 2.0)) continue;
+          if (insideBuilding(x, z, 1.2)) continue;
+          if (roadClearance(roadIndex, x, z) < 1.2) continue;
           allTrees.push({
             x,
             z,
             height: 6 + random01(seed, 3) * 4,
-            crownRadius: 1.15 + random01(seed, 4) * 0.75,
-            shade: Math.floor(random01(seed, 5) * TREE_GREEN.length),
             seed,
           });
         }
@@ -793,14 +821,12 @@ export function createStreetProps(
           const px = x + (random01(seed, 1) - 0.5) * 5;
           const pz = z + (random01(seed, 2) - 0.5) * 5;
           if (!pointInPolygon(px, pz, polygon)) continue;
-          if (roadDistanceSq(px, pz, tile.roads) < 12 * 12) continue;
+          if (roadClearance(roadIndex, px, pz) < 2) continue;
           if (insideBuilding(px, pz, 2.0)) continue;
           allTrees.push({
             x: px,
             z: pz,
             height: 6 + random01(seed, 3) * 4,
-            crownRadius: 1.15 + random01(seed, 4) * 0.75,
-            shade: Math.floor(random01(seed, 5) * TREE_GREEN.length),
             seed,
           });
         }
@@ -828,11 +854,9 @@ export function createStreetProps(
       allStops.push(...tile.stops);
     }
 
-    // Keep deterministic, spatially distributed global caps.
+    // Keep deterministic order; видимость ограничивается в update() по дистанции.
     allTrees.sort((a, b) => a.seed - b.seed);
-    if (allTrees.length > MAX_TREES) allTrees.length = MAX_TREES;
     allLamps.sort((a, b) => a.seed - b.seed);
-    if (allLamps.length > MAX_LAMPS) allLamps.length = MAX_LAMPS;
     allStops.sort((a, b) => a.seed - b.seed);
 
     // Reallocate the sidewalk instance buffer only when the loaded tile set changes.
@@ -894,6 +918,36 @@ export function createStreetProps(
     geometry.computeBoundingBox();
     geometry.computeBoundingSphere();
     return geometry;
+  }
+
+  async function loadTreeBillboards(): Promise<void> {
+    const textureLoader = new THREE.TextureLoader();
+    const capacity = Math.ceil(MAX_TREES / TREE_BILLBOARD_KEYS.length) + 64;
+    for (const key of TREE_BILLBOARD_KEYS) {
+      try {
+        const texture = await textureLoader.loadAsync(
+          `${import.meta.env.BASE_URL}textures/trees/${key}.png`,
+        );
+        if (disposed) { texture.dispose(); return; }
+        texture.colorSpace = THREE.SRGBColorSpace;
+        texture.anisotropy = 4;
+        const material = new THREE.MeshBasicMaterial({
+          map: texture,
+          alphaTest: 0.45,
+          side: THREE.DoubleSide,
+          toneMapped: false,
+        });
+        const night = scene.userData.isNight === true || scene.userData.timeOfDay === 'night';
+        material.color.setHex(night ? 0x8a97a6 : 0xffffff);
+        const mesh = makeInstanced(
+          treeBillboardGeometry, material, capacity, `street-tree-billboard-${key}`,
+        );
+        scene.add(mesh);
+        treeBillboards.push({ mesh, material, texture });
+      } catch (error) {
+        if (!disposed) console.warn(`[streetProps] tree billboard "${key}" unavailable:`, error);
+      }
+    }
   }
 
   async function loadCityModels(): Promise<void> {
@@ -1054,12 +1108,13 @@ export function createStreetProps(
         Math.floor(DETAIL_LAMP_TRIANGLE_BUDGET / Math.max(1, modelLamp.triangles)))
       : 0;
 
-    const treeTriangles = 12;
-    const treeCount = Math.min(
-      nearbyTrees.length - detailTreeTotal, MAX_TREES,
+    const treeTriangles = 2; // billboard: 2 треугольника
+    const billboardTotal = Math.min(
+      nearbyTrees.length - detailTreeTotal,
+      MAX_TREES - detailTreeTotal,
       Math.floor(remainingTriangles / treeTriangles),
     );
-    remainingTriangles -= treeCount * treeTriangles;
+    remainingTriangles -= billboardTotal * treeTriangles;
 
     const lampTriangles = 12;
     const lampCount = Math.min(
@@ -1077,18 +1132,23 @@ export function createStreetProps(
     const sidewalkCount = Math.min(nearbySidewalks.length, sidewalkCapacity);
     remainingTriangles -= sidewalkCount * 2;
 
-    for (let i = 0; i < treeCount; i++) {
+    // Дальние деревья — billboard'ы, отрендеренные из тех же CC0-моделей.
+    const perBillboard = new Array<number>(treeBillboards.length).fill(0);
+    for (let i = 0; i < billboardTotal; i++) {
+      if (treeBillboards.length === 0) break;
       const tree = nearbyTrees[detailTreeTotal + i].item;
-      const trunkHeight = tree.height * 0.48;
-      const crownHeight = tree.height * 0.56;
-      writeMatrix(treeTrunks, i, tree.x, trunkHeight * 0.5, tree.z, 0,
-        1, trunkHeight, 1);
-      writeMatrix(treeCrowns, i, tree.x, trunkHeight + crownHeight * 0.5 - 0.15, tree.z, 0,
-        tree.crownRadius, crownHeight, tree.crownRadius);
-      treeCrowns.setColorAt(i, TREE_GREEN_COLORS[tree.shade]);
+      const variant = tree.seed % treeBillboards.length;
+      const batch = treeBillboards[variant];
+      const index = perBillboard[variant];
+      if (index >= batch.mesh.instanceMatrix.count) continue;
+      const yaw = Math.atan2(cameraPos.x - tree.x, cameraPos.z - tree.z);
+      writeMatrix(batch.mesh, index, tree.x, tree.height * 0.5, tree.z, yaw,
+        tree.height, tree.height, 1);
+      perBillboard[variant] = index + 1;
     }
-    updateInstancedMesh(treeTrunks, treeCount);
-    updateInstancedMesh(treeCrowns, treeCount);
+    for (let v = 0; v < treeBillboards.length; v++) {
+      updateInstancedMesh(treeBillboards[v].mesh, perBillboard[v]);
+    }
 
     for (let i = 0; i < lampCount; i++) {
       const lamp = nearbyLamps[detailLampTotal + i].item;
@@ -1172,6 +1232,9 @@ export function createStreetProps(
     const isNight = scene.userData.isNight === true || scene.userData.timeOfDay === 'night';
     lampHeadMaterial.emissive.setHex(isNight ? 0xffb75e : 0x000000);
     lampHeadMaterial.emissiveIntensity = isNight ? 1.8 : 0;
+    for (const batch of treeBillboards) {
+      batch.material.color.setHex(isNight ? 0x8a97a6 : 0xffffff);
+    }
     lampPools.visible = isNight;
     for (let i = 0; i < pointLights.length; i++) {
       const light = pointLights[i];
@@ -1189,7 +1252,8 @@ export function createStreetProps(
     if (disposed) return;
     disposed = true;
 
-    const renderObjects: THREE.Object3D[] = [treeTrunks, treeCrowns, lampPoles, lampHeads, lampPools, sidewalks, roadLines];
+    const renderObjects: THREE.Object3D[] = [lampPoles, lampHeads, lampPools, sidewalks, roadLines];
+    for (const batch of treeBillboards) renderObjects.push(batch.mesh);
     if (sovietStopMesh) renderObjects.push(sovietStopMesh);
     if (modernStopMesh) renderObjects.push(modernStopMesh);
     for (const batch of modelTrees) renderObjects.push(batch.mesh);
@@ -1209,13 +1273,17 @@ export function createStreetProps(
     }
 
     // Instanced meshes share module-owned geometries/materials. Dispose each once.
-    trunkGeometry.dispose();
-    crownGeometry.dispose();
+    for (const batch of treeBillboards) {
+      scene.remove(batch.mesh);
+      batch.mesh.dispose();
+      batch.material.dispose();
+      batch.texture.dispose();
+    }
+    treeBillboardGeometry?.dispose();
+    treeBillboardGeometry?.dispose();
     lampPoleGeometry.dispose();
     lampHeadGeometry.dispose();
     sidewalkGeometry.dispose();
-    trunkMaterial.dispose();
-    crownMaterial.dispose();
     lampPoleMaterial.dispose();
     lampHeadMaterial.dispose();
     sidewalkMaterial.dispose();
@@ -1231,6 +1299,9 @@ export function createStreetProps(
   }
 
   rebuildTileCandidates();
+  void loadTreeBillboards().catch((error: unknown) => {
+    if (!disposed) console.error('[streetProps] Failed to load tree billboards:', error);
+  });
   void loadStopModels().catch((error: unknown) => {
     if (!disposed) console.error('[streetProps] Failed to load bus stop GLB models:', error);
   });
@@ -1239,7 +1310,7 @@ export function createStreetProps(
   function getStats() {
     return {
       tiles: Array.from(getTileKeys()).length,
-      trees: treeTrunks?.count ?? 0,
+      trees: treeBillboards.reduce((sum, b) => sum + b.mesh.count, 0),
       lamps: lampPoles?.count ?? 0,
       sidewalks: sidewalks?.count ?? 0,
       lines: roadLines?.geometry?.getAttribute('position')?.count ?? 0,

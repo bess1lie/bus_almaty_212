@@ -237,9 +237,9 @@ export class Bus {
       for (const w of this.fallbackWheels) w.rotation.x += spin;
     }
 
-    // Кабина: фиксированный FOV 65° без искажения приборной панели
-    if (this.cameraMode === 'driver' && this.camera.fov !== 65) {
-      this.camera.fov = 65;
+    // Кабина: фиксированный FOV 68° без искажения приборной панели
+    if (this.cameraMode === 'driver' && this.camera.fov !== 68) {
+      this.camera.fov = 68;
       this.camera.updateProjectionMatrix();
     }
 

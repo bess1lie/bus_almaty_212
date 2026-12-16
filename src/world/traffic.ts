@@ -146,10 +146,20 @@ function damp(current: number, target: number, lambda: number, dt: number): numb
   return current + (target - current) * (1 - Math.exp(-lambda * dt));
 }
 
+/** Кратчайшая разница углов в диапазоне -π..π. */
+function angleDelta(target: number, current: number): number {
+  return Math.atan2(Math.sin(target - current), Math.cos(target - current));
+}
+
+/** Плавный поворот с учётом перехода через ±π. */
+function dampAngle(current: number, target: number, lambda: number, dt: number): number {
+  return current + angleDelta(target, current) * (1 - Math.exp(-lambda * dt));
+}
+
 export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficController {
   const isMobile = typeof navigator !== 'undefined'
     && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
-  const maxCars = isMobile ? 6 : 16;
+  const maxCars = isMobile ? 14 : 40;
   const maxPeds = isMobile ? 16 : 30;
 
   // Детерминированный xorshift: одинаковая раскладка при одинаковом старте.
@@ -168,6 +178,8 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
   const carZ = new Float32Array(maxCars);
   const carUx = new Float32Array(maxCars);
   const carUz = new Float32Array(maxCars);
+  const carNx = new Float32Array(maxCars);
+  const carNz = new Float32Array(maxCars);
   const carYaw = new Float32Array(maxCars);
   const carValid = new Uint8Array(maxCars);
 
@@ -285,6 +297,9 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
       speedLimit: edgeSpeedLimit(edge),
     };
     carSpeed[i] = graphCars[i]!.speedLimit * (0.5 + rand() * 0.4);
+    carYaw[i] = Math.atan2(-graphCars[i]!.ux, -graphCars[i]!.uz);
+    carNx[i] = -graphCars[i]!.uz;
+    carNz[i] = graphCars[i]!.ux;
     carValid[i] = 0;
     return true;
   }
@@ -469,15 +484,22 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
       }
 
       const distance = gc.t * gc.length;
-      const nx = -gc.uz;
-      const nz = gc.ux;
+      // Нормаль полосы доворачиваем плавно: иначе на развороте/повороте
+      // машина мгновенно перескакивает на другую сторону дороги.
+      carNx[i] = damp(carNx[i], -gc.uz, 3, step);
+      carNz[i] = damp(carNz[i], gc.ux, 3, step);
+      const nLen = Math.hypot(carNx[i], carNz[i]) || 1;
+      const nx = carNx[i] / nLen;
+      const nz = carNz[i] / nLen;
       const x = gc.ax + gc.ux * distance + nx * gc.off;
       const z = gc.az + gc.uz * distance + nz * gc.off;
       carX[i] = x;
       carZ[i] = z;
       carUx[i] = gc.ux;
       carUz[i] = gc.uz;
-      carYaw[i] = Math.atan2(-gc.ux, -gc.uz);
+      const targetYaw = Math.atan2(-gc.ux, -gc.uz);
+      const turnDelta = Math.abs(angleDelta(targetYaw, carYaw[i]));
+      carYaw[i] = dampAngle(carYaw[i], targetYaw, 5, step);
       carValid[i] = 1;
 
       const dx = x - playerPos.x;
@@ -492,6 +514,8 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
       // Простое следование: тормозим перед автобусом и попутными машинами.
       const car = gc;
       let target = car.speedLimit;
+      // На перекрёстке машина сбрасывает скорость, пока доворачивает кузов.
+      target *= 1 - 0.55 * Math.min(1, turnDelta / (Math.PI * 0.5));
       const consider = (ox: number, oz: number, ovx: number, ovz: number, ospeed: number) => {
         const ddx = ox - x;
         const ddz = oz - z;

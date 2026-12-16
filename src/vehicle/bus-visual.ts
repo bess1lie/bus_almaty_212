@@ -3,7 +3,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import type { RigidBody } from '@dimforge/rapier3d-compat';
 
 const WHEEL_RADIUS = 0.425;
-const MAX_FRONT_STEER_RAD = 0.50;
+const MAX_FRONT_STEER_RAD = 0.60;
 const MAX_STEERING_WHEEL_RAD = THREE.MathUtils.degToRad(960) * 0.5; // 960° от упора до упора
 const DOOR_TRAVEL = 0.30;
 const DOOR_DAMPING = 8.0;

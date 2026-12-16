@@ -37,6 +37,7 @@ const matrix = new THREE.Matrix4();
 const position = new THREE.Vector3();
 const quaternion = new THREE.Quaternion();
 const scale = new THREE.Vector3();
+const euler = new THREE.Euler();
 
 function carPositions() {
   const mesh = scene.getObjectByName('traffic-cars');
@@ -45,7 +46,8 @@ function carPositions() {
     mesh.getMatrixAt(i, matrix);
     matrix.decompose(position, quaternion, scale);
     const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(quaternion);
-    out.push({ x: position.x, z: position.z, fx: forward.x, fz: forward.z });
+    euler.setFromQuaternion(quaternion, 'YXZ');
+    out.push({ x: position.x, z: position.z, fx: forward.x, fz: forward.z, yaw: euler.y });
   }
   return out;
 }
@@ -67,20 +69,28 @@ let roadOk = true;
 let finite = true;
 let pedsBefore = null;
 let pedTravel = 0;
+let maxYawStep = 0;
+let previousYaw = [];
 const dt = 1 / 60;
 
 for (let step = 0; step < 60 * 60; step++) {
   traffic.update(dt, player, playerForward, false);
-  for (const car of carPositions()) {
+  const cars = carPositions();
+  for (let i = 0; i < cars.length; i++) {
+    const car = cars[i];
     if (!Number.isFinite(car.x) || !Number.isFinite(car.z)) finite = false;
-    const nearestX = THREE.MathUtils.clamp(car.x, 0, 500);
-    const lateral = car.z;
-    if (Math.abs(lateral) > 6) roadOk = false;
-    const right = { x: -car.fz, z: car.fx };
-    const side = (car.x - nearestX) * right.x + lateral * right.z;
-    if (side < 2.5 || side > 3.9) laneOk = false;
+    if (Math.abs(car.z) > 6) roadOk = false;
+    if (Math.abs(car.x) > 10 && Math.abs(car.x) < 490 && Math.abs(car.fx) > 0.8) {
+      const expectedZ = car.fx > 0 ? 3.2 : -3.2;
+      if (Math.abs(car.z - expectedZ) > 0.6) laneOk = false;
+    }
+    if (previousYaw[i] !== undefined) {
+      const delta = Math.atan2(Math.sin(car.yaw - previousYaw[i]), Math.cos(car.yaw - previousYaw[i]));
+      maxYawStep = Math.max(maxYawStep, Math.abs(delta));
+    }
     minBusDistance = Math.min(minBusDistance, Math.hypot(car.x - player.x, car.z - player.z));
   }
+  previousYaw = cars.map((car) => car.yaw);
   if (step === 120) pedsBefore = pedPositions();
   if (step === 240 && pedsBefore) {
     const now = pedPositions();
@@ -95,6 +105,7 @@ check('машины заспавнились', stats.cars > 0, `cars=${stats.car
 check('пешеходы заспавнились', stats.pedestrians > 0, `peds=${stats.pedestrians}`);
 check('машины на проезжей части', roadOk);
 check('машины держат правую полосу', laneOk);
+check('поворот кузова плавный', maxYawStep < 0.3, `max=${maxYawStep.toFixed(3)} рад/кадр`);
 check('машины не врезаются в автобус', minBusDistance > 3, `min=${minBusDistance.toFixed(2)} м`);
 check('пешеходы идут, а не стоят', pedTravel > 0.5, `max=${pedTravel.toFixed(2)} м за 2 с`);
 check('нет NaN в матрицах', finite);

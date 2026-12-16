@@ -86,8 +86,41 @@ function buildCarBody(): THREE.BufferGeometry {
   ]);
 }
 
+/** Фургон: выше и длиннее легковушки. */
+function buildVanBody(): THREE.BufferGeometry {
+  const body = new THREE.BoxGeometry(2.0, 1.5, 5.4);
+  body.translate(0, 0.9, 0);
+  const windowBand = new THREE.BoxGeometry(2.02, 0.45, 2.2);
+  windowBand.translate(0, 1.35, -0.9);
+  return mergeParts([
+    { geometry: body, color: [1, 1, 1] },
+    { geometry: windowBand, color: [0.25, 0.32, 0.38] },
+  ]);
+}
+
+/** Грузовик: кабина спереди, грузовой кузов сзади. */
+function buildTruckBody(): THREE.BufferGeometry {
+  const cab = new THREE.BoxGeometry(2.2, 1.6, 2.2);
+  cab.translate(0, 1.0, -2.5);
+  const cargo = new THREE.BoxGeometry(2.3, 2.2, 4.6);
+  cargo.translate(0, 1.25, 1.4);
+  const windowBand = new THREE.BoxGeometry(2.22, 0.5, 1.2);
+  windowBand.translate(0, 1.45, -2.9);
+  return mergeParts([
+    { geometry: cab, color: [1, 1, 1] },
+    { geometry: cargo, color: [0.82, 0.82, 0.8] },
+    { geometry: windowBand, color: [0.25, 0.32, 0.38] },
+  ]);
+}
+
 /** Две фары (тёплый белый) и два фонаря (красный): 8 треугольников. */
-function buildCarLights(): THREE.BufferGeometry {
+function buildCarLights(
+  frontZ: number,
+  frontY: number,
+  rearZ: number,
+  rearY: number,
+  halfX: number,
+): THREE.BufferGeometry {
   const positions: number[] = [];
   const colors: number[] = [];
 
@@ -103,12 +136,10 @@ function buildCarLights(): THREE.BufferGeometry {
     for (let v = 0; v < 6; v++) colors.push(color[0], color[1], color[2]);
   };
 
-  // Передние фары: z = -2.13 (нос кузова), светят вперёд (-Z).
-  quad(-0.58, 0.52, -2.13, 0.34, 0.16, [1.0, 0.93, 0.72]);
-  quad(0.58, 0.52, -2.13, 0.34, 0.16, [1.0, 0.93, 0.72]);
-  // Задние фонари: z = +2.13.
-  quad(-0.58, 0.58, 2.13, 0.30, 0.14, [1.0, 0.14, 0.09]);
-  quad(0.58, 0.58, 2.13, 0.30, 0.14, [1.0, 0.14, 0.09]);
+  quad(-halfX, frontY, frontZ, 0.34, 0.16, [1.0, 0.93, 0.72]);
+  quad(halfX, frontY, frontZ, 0.34, 0.16, [1.0, 0.93, 0.72]);
+  quad(-halfX, rearY, rearZ, 0.30, 0.14, [1.0, 0.14, 0.09]);
+  quad(halfX, rearY, rearZ, 0.30, 0.14, [1.0, 0.14, 0.09]);
 
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
@@ -116,6 +147,13 @@ function buildCarLights(): THREE.BufferGeometry {
   geometry.computeBoundingSphere();
   return geometry;
 }
+
+const CAR_LIGHT_LAYOUTS = [
+  { frontZ: -2.13, frontY: 0.52, rearZ: 2.13, rearY: 0.58, halfX: 0.58 },
+  { frontZ: -2.70, frontY: 0.62, rearZ: 2.70, rearY: 0.72, halfX: 0.72 },
+  { frontZ: -3.60, frontY: 0.70, rearZ: 3.60, rearY: 0.82, halfX: 0.80 },
+] as const;
+const CAR_TYPE_COUNT = CAR_LIGHT_LAYOUTS.length;
 
 /** Тело-цилиндр + голова: 40 треугольников, 1 геометрия. */
 function buildPedestrian(): THREE.BufferGeometry {
@@ -174,6 +212,7 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
   // --- Машины ---
   const graphCars: Array<GraphCar | null> = new Array(maxCars).fill(null);
   const carSpeed = new Float32Array(maxCars);
+  const carType = new Uint8Array(maxCars);
   const carX = new Float32Array(maxCars);
   const carZ = new Float32Array(maxCars);
   const carUx = new Float32Array(maxCars);
@@ -202,8 +241,10 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
   let lastPlayerX = 0;
   let lastPlayerZ = 0;
 
-  const carBodyGeometry = buildCarBody();
-  const carLightGeometry = buildCarLights();
+  const carBodyGeometries = [buildCarBody(), buildVanBody(), buildTruckBody()];
+  const carLightGeometries = CAR_LIGHT_LAYOUTS.map((layout) => buildCarLights(
+    layout.frontZ, layout.frontY, layout.rearZ, layout.rearY, layout.halfX,
+  ));
   const pedGeometry = buildPedestrian();
 
   const carMaterial = new THREE.MeshLambertMaterial({ vertexColors: true });
@@ -215,29 +256,48 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
   });
   const pedMaterial = new THREE.MeshLambertMaterial({ vertexColors: true });
 
-  const carMesh = new THREE.InstancedMesh(carBodyGeometry, carMaterial, maxCars);
-  const lightMesh = new THREE.InstancedMesh(carLightGeometry, lightMaterial, maxCars);
-  const pedMesh = new THREE.InstancedMesh(pedGeometry, pedMaterial, maxPeds);
-  carMesh.name = 'traffic-cars';
-  lightMesh.name = 'traffic-lights';
-  pedMesh.name = 'traffic-pedestrians';
-  for (const mesh of [carMesh, lightMesh, pedMesh]) {
-    mesh.count = 0;
-    mesh.frustumCulled = false; // матрицы в мировых координатах, индексы компактуются
-    mesh.castShadow = false;
-    mesh.receiveShadow = false;
-    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    scene.add(mesh);
+  const carBodies: THREE.InstancedMesh[] = [];
+  const carLights: THREE.InstancedMesh[] = [];
+  for (let type = 0; type < CAR_TYPE_COUNT; type++) {
+    const body = new THREE.InstancedMesh(carBodyGeometries[type], carMaterial, maxCars);
+    const lights = new THREE.InstancedMesh(carLightGeometries[type], lightMaterial, maxCars);
+    body.name = `traffic-cars-${type}`;
+    lights.name = `traffic-lights-${type}`;
+    for (const mesh of [body, lights]) {
+      mesh.count = 0;
+      mesh.frustumCulled = false; // матрицы в мировых координатах, индексы компактуются
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      scene.add(mesh);
+    }
+    lights.visible = false; // днём фар нет
+    carBodies.push(body);
+    carLights.push(lights);
   }
-  lightMesh.visible = false; // днём фар нет
+
+  const pedMesh = new THREE.InstancedMesh(pedGeometry, pedMaterial, maxPeds);
+  pedMesh.name = 'traffic-pedestrians';
+  pedMesh.count = 0;
+  pedMesh.frustumCulled = false;
+  pedMesh.castShadow = false;
+  pedMesh.receiveShadow = false;
+  pedMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  scene.add(pedMesh);
 
   // Цвета задаём один раз: instanceColor живёт в буфере и в update не трогается.
   const carColors = CAR_COLORS.map((hex) => new THREE.Color(hex));
   const pedColors = PED_COLORS.map((hex) => new THREE.Color(hex));
-  for (let i = 0; i < maxCars; i++) carMesh.setColorAt(i, carColors[i % carColors.length]);
+  for (let type = 0; type < CAR_TYPE_COUNT; type++) {
+    for (let i = 0; i < maxCars; i++) {
+      carBodies[type].setColorAt(i, carColors[(i + type) % carColors.length]);
+    }
+    const bodyColor = carBodies[type].instanceColor;
+    if (bodyColor) bodyColor.needsUpdate = true;
+  }
   for (let i = 0; i < maxPeds; i++) pedMesh.setColorAt(i, pedColors[i % pedColors.length]);
-  if (carMesh.instanceColor) carMesh.instanceColor.needsUpdate = true;
-  if (pedMesh.instanceColor) pedMesh.instanceColor.needsUpdate = true;
+  const pedColor = pedMesh.instanceColor;
+  if (pedColor) pedColor.needsUpdate = true;
 
   const scratch = new THREE.Object3D();
   let initialized = false;
@@ -323,6 +383,7 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
       speedLimit: edgeSpeedLimit(edge),
     };
     carSpeed[i] = graphCars[i]!.speedLimit * (0.5 + rand() * 0.4);
+    carType[i] = Math.floor(rand() * CAR_TYPE_COUNT);
     carYaw[i] = Math.atan2(-graphCars[i]!.ux, -graphCars[i]!.uz);
     carNx[i] = -graphCars[i]!.uz;
     carNz[i] = graphCars[i]!.ux;
@@ -479,7 +540,7 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
 
     if (night !== lastNight) {
       lastNight = night;
-      lightMesh.visible = night;
+      for (const lights of carLights) lights.visible = night;
       pedMaterial.color.setHex(night ? 0xbcc3cc : 0xffffff); // ночью чуть темнее
     }
 
@@ -495,7 +556,7 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
       }
     }
 
-    let carCount = 0;
+    const typeCounts = new Array<number>(CAR_TYPE_COUNT).fill(0);
     for (let i = 0; i < maxCars; i++) {
       let gc = graphCars[i];
       if (!gc) continue;
@@ -563,14 +624,17 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
       scratch.rotation.set(0, carYaw[i], 0);
       scratch.scale.set(1, 1, 1);
       scratch.updateMatrix();
-      carMesh.setMatrixAt(carCount, scratch.matrix);
-      lightMesh.setMatrixAt(carCount, scratch.matrix); // фары едут с кузовом
-      carCount++;
+      const type = carType[i] % CAR_TYPE_COUNT;
+      carBodies[type].setMatrixAt(typeCounts[type], scratch.matrix);
+      carLights[type].setMatrixAt(typeCounts[type], scratch.matrix); // фары едут с кузовом
+      typeCounts[type]++;
     }
-    carMesh.count = carCount;
-    lightMesh.count = carCount;
-    carMesh.instanceMatrix.needsUpdate = true;
-    if (night) lightMesh.instanceMatrix.needsUpdate = true;
+    for (let type = 0; type < CAR_TYPE_COUNT; type++) {
+      carBodies[type].count = typeCounts[type];
+      carLights[type].count = typeCounts[type];
+      carBodies[type].instanceMatrix.needsUpdate = true;
+      if (night) carLights[type].instanceMatrix.needsUpdate = true;
+    }
 
     // --- Пешеходы: тротуар вдоль OSM-рёбер, шаг с покачиванием ---
     let pedCount = 0;
@@ -614,22 +678,24 @@ export function createTraffic(scene: THREE.Scene, graph?: RoadGraph): TrafficCon
   }
 
   function getStats(): { cars: number; pedestrians: number } {
-    return { cars: carMesh.count, pedestrians: pedMesh.count };
+    return { cars: carBodies.reduce((sum, mesh) => sum + mesh.count, 0), pedestrians: pedMesh.count };
   }
 
   function dispose(): void {
     if (disposed) return;
     disposed = true;
 
-    scene.remove(carMesh);
-    scene.remove(lightMesh);
+    for (let type = 0; type < CAR_TYPE_COUNT; type++) {
+      scene.remove(carBodies[type]);
+      scene.remove(carLights[type]);
+      carBodies[type].dispose();
+      carLights[type].dispose();
+      carBodyGeometries[type].dispose();
+      carLightGeometries[type].dispose();
+    }
     scene.remove(pedMesh);
-    carMesh.dispose();
-    lightMesh.dispose();
     pedMesh.dispose();
 
-    carBodyGeometry.dispose();
-    carLightGeometry.dispose();
     pedGeometry.dispose();
     carMaterial.dispose();
     lightMaterial.dispose();

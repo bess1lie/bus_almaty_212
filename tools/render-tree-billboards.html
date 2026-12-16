@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head><meta charset="UTF-8"><title>Tree billboard renderer</title></head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+const SIZE = 256;
+const FILES = [
+  ['tree-oak.glb', 'oak'],
+  ['tree-broad.glb', 'broad'],
+  ['tree-pine.glb', 'pine'],
+];
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+renderer.setSize(SIZE, SIZE);
+renderer.setClearColor(0x000000, 0);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445544, 1.5));
+const sun = new THREE.DirectionalLight(0xffffff, 1.8);
+sun.position.set(3, 6, 4);
+scene.add(sun);
+
+const loader = new GLTFLoader();
+window.__billboards = {};
+for (const [file, key] of FILES) {
+  const gltf = await loader.loadAsync(`${import.meta.env.BASE_URL}models/city/${file}`);
+  const root = gltf.scene;
+  const box = new THREE.Box3().setFromObject(root);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  root.position.set(-center.x, -box.min.y, -center.z);
+  root.scale.setScalar(1 / Math.max(size.y, 0.001));
+  const holder = new THREE.Group();
+  holder.add(root);
+  scene.add(holder);
+
+  const camera = new THREE.OrthographicCamera(-0.55, 0.55, 1.08, -0.04, 0.01, 20);
+  camera.position.set(0, 0.5, 4);
+  camera.lookAt(0, 0.5, 0);
+  renderer.render(scene, camera);
+  window.__billboards[key] = renderer.domElement.toDataURL('image/png');
+  scene.remove(holder);
+}
+window.__billboardsReady = true;
+</script>
+</body>
+</html>

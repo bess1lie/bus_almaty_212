@@ -180,6 +180,7 @@
 }
 
 .speed-dial {
+  --speed-ratio: 0;
   position: relative;
   display: grid;
   flex: 0 0 88px;
@@ -196,8 +197,8 @@
   border-radius: 50%;
   background: conic-gradient(
     from 225deg,
-    var(--ui-accent) 0deg 220deg,
-    var(--ui-line) 220deg 270deg,
+    var(--ui-accent) 0deg calc(var(--speed-ratio) * 270deg),
+    var(--ui-line) calc(var(--speed-ratio) * 270deg) 270deg,
     transparent 270deg 360deg
   );
   -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 6px), #000 calc(100% - 5px));
@@ -562,6 +563,20 @@
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   font-size: 10px;
   letter-spacing: .08em;
+}
+
+.menu-attribution {
+  display: block;
+  margin-top: 6px;
+  font-size: 9px;
+  letter-spacing: .04em;
+  opacity: .8;
+}
+
+.menu-attribution a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 /* Static showcase: HUD and menu shown together only in preview.html. */
